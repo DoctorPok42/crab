@@ -12,14 +12,14 @@ url=http://localhost:3300 # not 3000: that is where CrabS3 runs in development
 
 cleanup() {
   status=$?
-  if [ "$status" -ne 0 ]; then compose logs web --tail 60 || true; fi
-  if [ "${KEEP:-}" != 1 ]; then compose down -v --remove-orphans >/dev/null 2>&1 || true; fi
+  if [[ "$status" -ne 0 ]]; then compose logs web --tail 60 || true; fi
+  if [[ "${KEEP:-}" != 1 ]]; then compose down -v --remove-orphans >/dev/null 2>&1 || true; fi
   exit "$status"
 }
 trap cleanup EXIT
 
 echo "› starting CrabS3 with $engine"
-[ "${CRAB_E2E_PULL:-1}" = 0 ] || compose pull -q web
+[[ "${CRAB_E2E_PULL:-1}" = 0 ]] || compose pull -q web
 compose down -v --remove-orphans >/dev/null 2>&1 || true # a stack left by KEEP=1 would hold the old seed
 compose up -d
 for _ in $(seq 120); do curl -sf "$url/api/health" >/dev/null && break; sleep 1; done
