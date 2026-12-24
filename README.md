@@ -5,10 +5,12 @@ Send files and secrets to your [CrabS3](https://github.com/DoctorPok42/CrabS3) i
 ## Install
 
 ```sh
-go install github.com/DoctorPok42/crab@latest
+brew install doctorpok42/tap/crab
 ```
 
-A Homebrew package (`brew install doctorpok42/tap/crab`) will come with the first release.
+Or download a binary from [Releases](https://github.com/DoctorPok42/crab/releases), or build it with `go install github.com/DoctorPok42/crab@latest`.
+
+Releases are cut by pushing a `v*` tag: `.github/workflows/release.yml` runs GoReleaser (`.goreleaser.yaml`), which publishes the binaries and updates [homebrew-tap](https://github.com/DoctorPok42/homebrew-tap).
 
 ## Log in
 
