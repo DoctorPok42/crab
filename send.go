@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -107,6 +106,9 @@ func parseSendArgs(args []string, stderr io.Writer) (sendOptions, error) {
 	var err error
 	if o.paths, err = parsePositionals(fs, args); err != nil {
 		return o, err
+	}
+	if len(o.paths) == 0 {
+		return o, errors.New(sendUsage)
 	}
 	if o.days, err = parseDays(*expire); err != nil {
 		return o, err
@@ -245,24 +247,10 @@ func (c *client) checkedPassword(stdin io.Reader, stderr io.Writer) (string, err
 	if err != nil {
 		return "", err
 	}
-	if minLen, ok := c.passwordMinLength(); ok && len(pw) < minLen {
+	if minLen, ok := c.setting("security_file_password_min_length"); ok && len(pw) < minLen {
 		return "", fmt.Errorf("the password must be at least %d characters long", minLen)
 	}
 	return pw, nil
-}
-
-// passwordMinLength reads the instance setting; ok is false when the instance does not say.
-func (c *client) passwordMinLength() (int, bool) {
-	const key = "security_file_password_min_length"
-	req, _ := http.NewRequest(http.MethodGet, c.url+"/api/settings?keys="+key, nil)
-	var res struct {
-		Settings map[string]any `json:"settings"`
-	}
-	if c.do(req, &res) != nil {
-		return 0, false
-	}
-	n, ok := res.Settings[key].(float64)
-	return int(n), ok && n > 0
 }
 
 // summary describes the batch options for the last line.
@@ -376,7 +364,7 @@ func (b *batch) completeAll(toComplete []*pending) error {
 			return b.named(b.items[p.i], err)
 		}
 	}
-	return b.postJSON("/api/upload/multipart/finish", map[string]any{"folderId": b.st.FolderID}, nil)
+	return b.c.postJSON("/api/upload/multipart/finish", map[string]any{"folderId": b.st.FolderID}, nil)
 }
 
 // printSummary is the one line a batch leaves without --verbose.
@@ -473,7 +461,7 @@ func (b *batch) sendFile(i int, it *item, before int64) (*pending, error) {
 // complete turns a sent file into a real file on the instance, and records it so a rerun skips it.
 func (b *batch) complete(p *pending) error {
 	it, fst := b.items[p.i], &b.st.Files[p.i]
-	if err := b.postJSON("/api/upload/multipart/complete", map[string]any{
+	if err := b.c.postJSON("/api/upload/multipart/complete", map[string]any{
 		"fileId": fst.FileID, "folderId": b.st.FolderID, "uploadId": p.uploadID, "parts": p.parts, "metadata": b.metaFor(it),
 	}, nil); err != nil {
 		return err
@@ -503,7 +491,7 @@ func (b *batch) dedupe(it *item) (bool, error) {
 	var res struct {
 		Duplicate bool `json:"duplicate"`
 	}
-	err := b.postJSON("/api/upload/dedupe-check", map[string]any{"hash": it.hash, "folderId": b.st.FolderID, "metadata": b.metaFor(it)}, &res)
+	err := b.c.postJSON("/api/upload/dedupe-check", map[string]any{"hash": it.hash, "folderId": b.st.FolderID, "metadata": b.metaFor(it)}, &res)
 	return res.Duplicate, err
 }
 
@@ -619,17 +607,8 @@ func (b *batch) sendPart(token string, n int, body *io.SectionReader, onRead fun
 
 var retryDelay = 2 * time.Second
 
-func (b *batch) postJSON(path string, body, out any) error {
-	data, err := json.Marshal(body)
-	if err != nil {
-		return err
-	}
-	req, _ := http.NewRequest(http.MethodPost, b.c.url+path, bytes.NewReader(data))
-	req.Header.Set(headerContentType, "application/json")
-	return b.c.do(req, out)
-}
-
 // parsePositionals lets flags come before or after the files: crab send a.zip b.pdf --expire 7d.
+// The caller checks how many it expects.
 func parsePositionals(fs *flag.FlagSet, args []string) ([]string, error) {
 	var pos []string
 	for {
@@ -641,9 +620,6 @@ func parsePositionals(fs *flag.FlagSet, args []string) ([]string, error) {
 		}
 		pos = append(pos, fs.Arg(0))
 		args = fs.Args()[1:]
-	}
-	if len(pos) == 0 {
-		return nil, errors.New(sendUsage)
 	}
 	return pos, nil
 }

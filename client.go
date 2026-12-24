@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -79,6 +80,29 @@ func apiError(status int, body []byte) error {
 		msg = msg[:200] + "…"
 	}
 	return &statusError{status: status, msg: msg}
+}
+
+func (c *client) postJSON(path string, body, out any) error {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, _ := http.NewRequest(http.MethodPost, c.url+path, bytes.NewReader(data))
+	req.Header.Set(headerContentType, "application/json")
+	return c.do(req, out)
+}
+
+// setting reads a numeric instance setting; ok is false when the instance does not say, or says 0.
+func (c *client) setting(key string) (int, bool) {
+	req, _ := http.NewRequest(http.MethodGet, c.url+"/api/settings?keys="+key, nil)
+	var res struct {
+		Settings map[string]any `json:"settings"`
+	}
+	if c.do(req, &res) != nil {
+		return 0, false
+	}
+	n, ok := res.Settings[key].(float64)
+	return int(n), ok && n > 0
 }
 
 type me struct {

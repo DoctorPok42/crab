@@ -22,6 +22,7 @@ type fakeCrabS3 struct {
 	mu          sync.Mutex
 	chunkSize   int64
 	minPassword int             // security_file_password_min_length, 0 = not exposed
+	maxViews    int             // security_secret_max_views, 0 = not exposed
 	duplicate   bool            // dedupe-check answers duplicate: true
 	failPart    string          // "file-k:n" answers 500
 	failRoute   string          // route answering 500, e.g. "multipart/complete"
@@ -34,7 +35,8 @@ type fakeCrabS3 struct {
 	folders     map[string]string         // fileID → folder from start
 	completed   map[string]map[string]any // fileID → complete body
 	calls       []string
-	finished    []string // folderIds sent to finish
+	finished    []string       // folderIds sent to finish
+	secret      map[string]any // body sent to secret/upload
 }
 
 func newFake(t *testing.T, chunkSize int64) (*fakeCrabS3, *httptest.Server) {
@@ -88,11 +90,18 @@ func (f *fakeCrabS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch name {
 	case "settings":
-		if f.minPassword == 0 {
-			reply(map[string]any{"settings": map[string]any{}})
-			return
+		settings := map[string]any{}
+		if f.minPassword > 0 {
+			settings["security_file_password_min_length"] = f.minPassword
 		}
-		reply(map[string]any{"settings": map[string]any{"security_file_password_min_length": f.minPassword}})
+		if f.maxViews > 0 {
+			settings["security_secret_max_views"] = f.maxViews
+		}
+		reply(map[string]any{"settings": settings})
+	case "secret/upload":
+		f.secret = body
+		w.WriteHeader(http.StatusCreated)
+		reply(map[string]any{"id": "sec-1"})
 	case "dedupe-check":
 		reply(map[string]any{"duplicate": f.duplicate})
 	case "multipart/start":
