@@ -43,7 +43,8 @@ homebrew_casks:
     hooks:
       post:
         # The binary is not notarized: without this, macOS refuses to run it.
+        # Homebrew's declarative steps DSL, not Ruby: {{staged_path}} is a Homebrew token, escaped for GoReleaser.
         install_steps: |
-          if OS.mac?
-            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/crab"]
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ "{{staged_path}}" }}/crab"]
           end
