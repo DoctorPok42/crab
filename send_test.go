@@ -103,24 +103,7 @@ func (f *fakeCrabS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.parts[id] = map[int][]byte{}
 		reply(map[string]any{"fileId": id, "uploadId": "up-" + id, "token": f.token(id), "chunkSize": f.chunkSize})
 	case "multipart/part":
-		tok := r.Header.Get("X-Upload-Token")
-		var k, gen int
-		if _, err := fmt.Sscanf(tok, "tok-%d-%d", &k, &gen); err != nil {
-			fail(http.StatusBadRequest, "Missing required headers")
-			return
-		}
-		if f.expired[tok] {
-			fail(http.StatusUnauthorized, "Invalid or expired upload token")
-			return
-		}
-		id, n := fmt.Sprintf("file-%d", k), 0
-		fmt.Sscanf(r.Header.Get("X-Part-Number"), "%d", &n)
-		if f.failPart == fmt.Sprintf("%s:%d", id, n) {
-			fail(http.StatusInternalServerError, "Internal Server Error")
-			return
-		}
-		f.parts[id][n], _ = io.ReadAll(r.Body)
-		reply(map[string]any{"etag": fmt.Sprintf(`"e%d"`, n)})
+		f.servePart(r, reply, fail)
 	case "multipart/resume":
 		id := r.Header.Get("X-File-Id")
 		switch {
@@ -140,6 +123,28 @@ func (f *fakeCrabS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// servePart stores one part, authenticated by its upload token like the real route.
+func (f *fakeCrabS3) servePart(r *http.Request, reply func(any), fail func(int, string)) {
+	tok := r.Header.Get("X-Upload-Token")
+	var k, gen int
+	if _, err := fmt.Sscanf(tok, "tok-%d-%d", &k, &gen); err != nil {
+		fail(http.StatusBadRequest, "Missing required headers")
+		return
+	}
+	if f.expired[tok] {
+		fail(http.StatusUnauthorized, "Invalid or expired upload token")
+		return
+	}
+	id, n := fmt.Sprintf("file-%d", k), 0
+	fmt.Sscanf(r.Header.Get("X-Part-Number"), "%d", &n)
+	if f.failPart == fmt.Sprintf("%s:%d", id, n) {
+		fail(http.StatusInternalServerError, "Internal Server Error")
+		return
+	}
+	f.parts[id][n], _ = io.ReadAll(r.Body)
+	reply(map[string]any{"etag": fmt.Sprintf(`"e%d"`, n)})
 }
 
 // assembled returns the bytes the server received for a file, in part order.
@@ -213,7 +218,8 @@ func TestSendUploadsAllPartsAndPrintsLink(t *testing.T) {
 	if len(f.finished) != 1 || f.finished[0] != folder || f.completed["file-1"]["folderId"] != folder {
 		t.Errorf("folder ids differ: start %q, finish %v", folder, f.finished)
 	}
-	if want := srv.URL + "/file/" + folder + "\n"; out != want {
+	want := srv.URL + "/file/" + folder + "\n"
+	if out != want {
 		t.Errorf("stdout = %q, want %q", out, want)
 	}
 	entries, _ := os.ReadDir(filepath.Join(os.Getenv("XDG_CACHE_HOME"), "crab"))
@@ -340,7 +346,7 @@ func TestSendDuplicateSkipsUpload(t *testing.T) {
 	if f.count("multipart/start") != 0 || f.count("multipart/part") != 0 || len(f.finished) != 1 {
 		t.Errorf("calls = %v", f.calls)
 	}
-	if want := srv.URL + "/file/" + f.finished[0] + "\n"; out != want {
+	if out != srv.URL+"/file/"+f.finished[0]+"\n" {
 		t.Errorf("stdout = %q", out)
 	}
 }

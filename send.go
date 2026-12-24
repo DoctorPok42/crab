@@ -18,45 +18,23 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
+const headerContentType = "Content-Type"
+
 const sendUsage = "usage: crab send FILE... [--expire 7d] [--max 3] [--password] [--email ADDR [--message TEXT]] [-v]"
 
 // send uploads one or more files under a single link, following CrabS3/doc/api-cli.md.
 func send(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("send", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	expire := fs.String("expire", "", "expiry in days, e.g. 7d (default: the instance setting)")
-	maxDl := fs.Int("max", 0, "maximum downloads (default: the instance setting)")
-	withPassword := fs.Bool("password", false, "protect the link with a password (asked, or read from CRAB_PASSWORD)")
-	email := fs.String("email", "", "email the link to this address")
-	message := fs.String("message", "", "message added to the email (needs --email)")
-	var verbose bool
-	fs.BoolVar(&verbose, "verbose", false, "one line per file")
-	fs.BoolVar(&verbose, "v", false, "short for --verbose")
-	paths, err := parsePositionals(fs, args)
+	o, err := parseSendArgs(args, stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return nil
 	}
 	if err != nil {
 		return err
-	}
-	days, err := parseDays(*expire)
-	if err != nil {
-		return err
-	}
-	if *maxDl < 0 {
-		return errors.New("--max must be positive")
-	}
-	if *email != "" && !strings.Contains(*email, "@") {
-		return fmt.Errorf("invalid --email %q", *email)
-	}
-	if *message != "" && *email == "" {
-		return errors.New("--message needs --email")
 	}
 
 	base, token, err := loadLogin()
@@ -66,7 +44,7 @@ func send(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	c := newClient(base, token)
 	con := newConsole(stderr)
 
-	items, err := openItems(paths)
+	items, err := openItems(o.paths)
 	if err != nil {
 		return err
 	}
@@ -76,30 +54,92 @@ func send(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		}
 	}()
 
-	// Shared by every file of the batch.
-	meta := map[string]string{}
-	if days > 0 {
-		meta["expireAfter"] = strconv.Itoa(days)
-	}
-	if *maxDl > 0 {
-		meta["maxDownloads"] = strconv.Itoa(*maxDl)
-	}
-	if *email != "" {
-		meta["emailRecipient"] = *email
-		meta["emailMessage"] = *message
-	}
-	if *withPassword {
-		pw, err := askPassword(stdin, stderr)
-		if err != nil {
+	meta := o.meta()
+	if o.password {
+		if meta["password"], err = c.checkedPassword(stdin, stderr); err != nil {
 			return err
 		}
-		// The server checks the length only at complete, after the bytes are sent: check it first.
-		if minLen, ok := c.passwordMinLength(); ok && len(pw) < minLen {
-			return fmt.Errorf("the password must be at least %d characters long", minLen)
-		}
-		meta["password"] = pw
 	}
 
+	total, err := hashItems(con, items)
+	if err != nil {
+		return err
+	}
+
+	b := &batch{c: c, con: con, meta: meta, items: items, total: total, detailed: o.verbose || len(items) == 1}
+	folderID, err := b.run()
+	if err != nil {
+		return err
+	}
+
+	link := base + "/file/" + folderID
+	if copyToClipboard(link) {
+		con.ok("Link copied to the clipboard")
+	}
+	if s := summary(o.days, o.maxDl, o.password, o.email); s != "" {
+		con.info("%s", con.dim(s))
+	}
+	fmt.Fprintln(stdout, newConsole(stdout).paint("1;4", link))
+	return nil
+}
+
+// sendOptions is the command line of crab send, checked.
+type sendOptions struct {
+	paths          []string
+	days, maxDl    int
+	password       bool
+	email, message string
+	verbose        bool
+}
+
+func parseSendArgs(args []string, stderr io.Writer) (sendOptions, error) {
+	var o sendOptions
+	fs := flag.NewFlagSet("send", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	expire := fs.String("expire", "", "expiry in days, e.g. 7d (default: the instance setting)")
+	fs.IntVar(&o.maxDl, "max", 0, "maximum downloads (default: the instance setting)")
+	fs.BoolVar(&o.password, "password", false, "protect the link with a password (asked, or read from CRAB_PASSWORD)")
+	fs.StringVar(&o.email, "email", "", "email the link to this address")
+	fs.StringVar(&o.message, "message", "", "message added to the email (needs --email)")
+	fs.BoolVar(&o.verbose, "verbose", false, "one line per file")
+	fs.BoolVar(&o.verbose, "v", false, "short for --verbose")
+
+	var err error
+	if o.paths, err = parsePositionals(fs, args); err != nil {
+		return o, err
+	}
+	if o.days, err = parseDays(*expire); err != nil {
+		return o, err
+	}
+	switch {
+	case o.maxDl < 0:
+		return o, errors.New("--max must be positive")
+	case o.email != "" && !strings.Contains(o.email, "@"):
+		return o, fmt.Errorf("invalid --email %q", o.email)
+	case o.message != "" && o.email == "":
+		return o, errors.New("--message needs --email")
+	}
+	return o, nil
+}
+
+// meta is the metadata shared by every file of the batch.
+func (o sendOptions) meta() map[string]string {
+	m := map[string]string{}
+	if o.days > 0 {
+		m["expireAfter"] = strconv.Itoa(o.days)
+	}
+	if o.maxDl > 0 {
+		m["maxDownloads"] = strconv.Itoa(o.maxDl)
+	}
+	if o.email != "" {
+		m["emailRecipient"] = o.email
+		m["emailMessage"] = o.message
+	}
+	return m
+}
+
+// hashItems fills each item's content hash behind one progress bar, and returns the batch size.
+func hashItems(con *console, items []*item) (int64, error) {
 	var total int64
 	for _, it := range items {
 		total += it.size
@@ -112,29 +152,15 @@ func send(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	hb := con.bar("hash", total, 0)
 	var hashed int64
 	for _, it := range items {
+		var err error
 		if it.hash, err = contentHash(&countingReader{r: it.f, onRead: func(n int64) { hb.set(hashed + n) }}); err != nil {
 			hb.abort()
-			return fmt.Errorf("%s: %w", it.name, err)
+			return 0, fmt.Errorf("%s: %w", it.name, err)
 		}
 		hashed += it.size
 	}
 	hb.finish("Hashed")
-
-	b := &batch{c: c, con: con, meta: meta, items: items, total: total, detailed: verbose || len(items) == 1}
-	folderID, err := b.run()
-	if err != nil {
-		return err
-	}
-
-	link := base + "/file/" + folderID
-	if copyToClipboard(link) {
-		con.ok("Link copied to the clipboard")
-	}
-	if s := summary(days, *maxDl, *withPassword, *email); s != "" {
-		con.info("%s", con.dim(s))
-	}
-	fmt.Fprintln(stdout, newConsole(stdout).paint("1;4", link))
-	return nil
+	return total, nil
 }
 
 // item is one file of the batch.
@@ -208,6 +234,19 @@ func askPassword(stdin io.Reader, stderr io.Writer) (string, error) {
 	}
 	if again != pw {
 		return "", errors.New("the passwords do not match")
+	}
+	return pw, nil
+}
+
+// checkedPassword asks for the password and checks its length now: the server checks it only at complete,
+// after every byte is sent.
+func (c *client) checkedPassword(stdin io.Reader, stderr io.Writer) (string, error) {
+	pw, err := askPassword(stdin, stderr)
+	if err != nil {
+		return "", err
+	}
+	if minLen, ok := c.passwordMinLength(); ok && len(pw) < minLen {
+		return "", fmt.Errorf("the password must be at least %d characters long", minLen)
 	}
 	return pw, nil
 }
@@ -306,12 +345,6 @@ func (b *batch) run() (folderID string, err error) {
 	}
 	b.st = st
 
-	named := func(it *item, err error) error {
-		if len(b.items) > 1 {
-			return fmt.Errorf("%s: %w", it.name, err)
-		}
-		return err
-	}
 	b.startedAt = time.Now()
 	var before int64 // bytes of the files already handled, done or skipped
 	var toComplete []*pending
@@ -319,31 +352,48 @@ func (b *batch) run() (folderID string, err error) {
 		p, err := b.sendFile(i, it, before)
 		before += it.size
 		if err != nil {
-			return "", named(it, err)
+			return "", b.named(it, err)
 		}
 		if p != nil {
 			toComplete = append(toComplete, p)
 		}
 	}
-	// Only now does the batch show up on the instance: a Ctrl-C above leaves nothing visible, and a rerun resumes.
-	const again = "%w (run the same command again to finish)"
-	for _, p := range toComplete {
-		if err := b.complete(p); err != nil {
-			return "", fmt.Errorf(again, named(b.items[p.i], err))
-		}
-	}
-	if err := b.postJSON("/api/upload/multipart/finish", map[string]any{"folderId": b.st.FolderID}, nil); err != nil {
-		return "", fmt.Errorf(again, err)
+	if err := b.completeAll(toComplete); err != nil {
+		return "", fmt.Errorf("%w (run the same command again to finish)", err)
 	}
 	if !b.detailed {
-		line := fmt.Sprintf("Sent %d files %s", len(b.items), b.con.dim(throughput(b.sent, b.sent, time.Since(b.startedAt))))
-		if b.skipped > 0 {
-			line += b.con.dim(fmt.Sprintf(" · %d already there", b.skipped))
-		}
-		b.con.ok("%s", line)
+		b.printSummary()
 	}
 	removeState(b.key)
 	return b.st.FolderID, nil
+}
+
+// completeAll makes the batch show up on the instance, only now that every byte is sent:
+// a Ctrl-C before leaves nothing visible, and a rerun resumes.
+func (b *batch) completeAll(toComplete []*pending) error {
+	for _, p := range toComplete {
+		if err := b.complete(p); err != nil {
+			return b.named(b.items[p.i], err)
+		}
+	}
+	return b.postJSON("/api/upload/multipart/finish", map[string]any{"folderId": b.st.FolderID}, nil)
+}
+
+// printSummary is the one line a batch leaves without --verbose.
+func (b *batch) printSummary() {
+	line := fmt.Sprintf("Sent %d files %s", len(b.items), b.con.dim(throughput(b.sent, b.sent, time.Since(b.startedAt))))
+	if b.skipped > 0 {
+		line += b.con.dim(fmt.Sprintf(" · %d already there", b.skipped))
+	}
+	b.con.ok("%s", line)
+}
+
+// named prefixes an error with the file name when the batch has several files.
+func (b *batch) named(it *item, err error) error {
+	if len(b.items) > 1 {
+		return fmt.Errorf("%s: %w", it.name, err)
+	}
+	return err
 }
 
 func (b *batch) save() {
@@ -467,7 +517,7 @@ func (b *batch) start(it *item) (session, error) {
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
-	req.Header.Set("Content-Type", ct)
+	req.Header.Set(headerContentType, ct)
 	var sess session
 	return sess, b.c.do(req, &sess)
 }
@@ -477,62 +527,67 @@ func (b *batch) sendParts(it *item, fileID string, sess session, i int, before i
 	if sess.ChunkSize <= 0 {
 		return nil, fmt.Errorf("server sent an invalid part size %d", sess.ChunkSize)
 	}
-	done := map[int]part{}
+	onServer := map[int]string{} // part number → ETag of the parts a previous run sent
 	for _, p := range sess.UploadedParts {
-		done[p.PartNumber] = p
+		onServer[p.PartNumber] = p.ETag
 	}
 	total := int((it.size + sess.ChunkSize - 1) / sess.ChunkSize)
 	partSize := func(n int) int64 { return min(sess.ChunkSize, it.size-int64(n-1)*sess.ChunkSize) }
 	var sent int64
-	for n := range done {
+	for n := range onServer {
 		sent += partSize(n)
 	}
-	if len(done) > 0 && b.detailed {
-		b.con.info("Resuming: %d/%d parts already on the server", len(done), total)
+	if len(onServer) > 0 && b.detailed {
+		b.con.info("Resuming: %d/%d parts already on the server", len(onServer), total)
 	}
 	already := sent
-	bar := b.con.bar("send", it.size, sent)
-	if len(b.items) > 1 {
-		bar = b.con.bar(fmt.Sprintf("[%d/%d] %s", i+1, len(b.items), it.name), it.size, sent).inBatch(b.total, before, b.sent, b.startedAt)
-		bar.quiet = !b.detailed
-	}
+	bar := b.partsBar(it, i, before, sent)
+
+	parts := make([]part, 0, total)
 	for n := 1; n <= total; n++ {
-		if _, ok := done[n]; ok {
-			continue
-		}
-		body := io.NewSectionReader(it.f, int64(n-1)*sess.ChunkSize, partSize(n))
-		onRead := func(read int64) { bar.set(sent + read) }
-		etag, err := b.sendPart(sess.Token, n, body, onRead)
-		var se *statusError
-		if errors.As(err, &se) && se.status == http.StatusUnauthorized {
-			// The upload token lasts 6 h: get a new one and retry this part once.
-			fresh, ferr := b.fetchSession(fileID)
-			if ferr != nil {
-				err = ferr
-			} else {
-				sess.Token = fresh.Token
-				body.Seek(0, io.SeekStart)
-				etag, err = b.sendPart(sess.Token, n, body, onRead)
+		etag, ok := onServer[n]
+		if !ok {
+			body := io.NewSectionReader(it.f, int64(n-1)*sess.ChunkSize, partSize(n))
+			var err error
+			if etag, err = b.sendPartRenewing(&sess, fileID, n, body, func(read int64) { bar.set(sent + read) }); err != nil {
+				bar.abort()
+				return nil, fmt.Errorf("part %d/%d: %w", n, total, err)
 			}
+			sent += partSize(n)
+			bar.set(sent)
+			bar.plain(n, total)
 		}
-		if err != nil {
-			bar.abort()
-			return nil, fmt.Errorf("part %d/%d: %w", n, total, err)
-		}
-		done[n] = part{PartNumber: n, ETag: etag}
-		sent += partSize(n)
-		bar.set(sent)
-		bar.plain(n, total)
+		parts = append(parts, part{PartNumber: n, ETag: etag})
 	}
 	bar.finish("Sent " + it.name)
 	b.sent += it.size - already
-
-	parts := make([]part, 0, len(done))
-	for _, p := range done {
-		parts = append(parts, p)
-	}
-	sort.Slice(parts, func(i, j int) bool { return parts[i].PartNumber < parts[j].PartNumber })
 	return parts, nil
+}
+
+// partsBar is the progress bar of one file; inside a batch it also shows the whole batch.
+func (b *batch) partsBar(it *item, i int, before, sent int64) *bar {
+	if len(b.items) == 1 {
+		return b.con.bar("send", it.size, sent)
+	}
+	bar := b.con.bar(fmt.Sprintf("[%d/%d] %s", i+1, len(b.items), it.name), it.size, sent).inBatch(b.total, before, b.sent, b.startedAt)
+	bar.quiet = !b.detailed
+	return bar
+}
+
+// sendPartRenewing sends one part; the upload token lasts 6 h, so on a 401 it gets a new one and retries once.
+func (b *batch) sendPartRenewing(sess *session, fileID string, n int, body *io.SectionReader, onRead func(int64)) (string, error) {
+	etag, err := b.sendPart(sess.Token, n, body, onRead)
+	var se *statusError
+	if !errors.As(err, &se) || se.status != http.StatusUnauthorized {
+		return etag, err
+	}
+	fresh, err := b.fetchSession(fileID)
+	if err != nil {
+		return "", err
+	}
+	sess.Token = fresh.Token
+	body.Seek(0, io.SeekStart)
+	return b.sendPart(sess.Token, n, body, onRead)
 }
 
 // sendPart retries network errors and 5xx a few times; a 4xx will not get better.
@@ -545,7 +600,7 @@ func (b *batch) sendPart(token string, n int, body *io.SectionReader, onRead fun
 		}
 		req, _ := http.NewRequest(http.MethodPost, b.c.url+"/api/upload/multipart/part", &countingReader{r: body, onRead: onRead})
 		req.ContentLength = body.Size()
-		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set(headerContentType, "application/octet-stream")
 		req.Header.Set("X-Upload-Token", token)
 		req.Header.Set("X-Part-Number", strconv.Itoa(n))
 		var res struct {
@@ -564,13 +619,13 @@ func (b *batch) sendPart(token string, n int, body *io.SectionReader, onRead fun
 
 var retryDelay = 2 * time.Second
 
-func (b *batch) postJSON(path string, body any, out any) error {
+func (b *batch) postJSON(path string, body, out any) error {
 	data, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
 	req, _ := http.NewRequest(http.MethodPost, b.c.url+path, bytes.NewReader(data))
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(headerContentType, "application/json")
 	return b.c.do(req, out)
 }
 
@@ -653,22 +708,47 @@ func removeState(key string) {
 }
 
 // copyToClipboard is best effort: no clipboard tool (a server, CI) is not an error.
+// The tools are run from fixed system folders, never looked up in PATH.
 var copyToClipboard = func(text string) bool {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.Command("pbcopy")
+		cmd = exec.Command("/usr/bin/pbcopy")
 	case "windows":
-		cmd = exec.Command("clip")
+		cmd = exec.Command(`C:\Windows\System32\clip.exe`)
 	default:
-		if os.Getenv("WAYLAND_DISPLAY") != "" {
-			cmd = exec.Command("wl-copy")
-		} else if os.Getenv("DISPLAY") != "" {
-			cmd = exec.Command("xclip", "-selection", "clipboard")
-		} else {
-			return false
+		if tool := linuxClipboardTool(); tool != nil {
+			cmd = exec.Command(tool[0], tool[1:]...)
 		}
+	}
+	if cmd == nil {
+		return false
 	}
 	cmd.Stdin = strings.NewReader(text)
 	return cmd.Run() == nil
+}
+
+// linuxClipboardTool finds wl-copy (Wayland) or xclip (X11) in the usual system folders, NixOS included.
+func linuxClipboardTool() []string {
+	var name string
+	var args []string
+	switch {
+	case os.Getenv("WAYLAND_DISPLAY") != "":
+		name = "wl-copy"
+	case os.Getenv("DISPLAY") != "":
+		name, args = "xclip", []string{"-selection", "clipboard"}
+	default:
+		return nil
+	}
+	for _, dir := range []string{"/usr/bin", "/bin", "/usr/local/bin", "/run/current-system/sw/bin"} {
+		if path := filepath.Join(dir, name); fileExists(path) {
+			return append([]string{path}, args...)
+		}
+	}
+	return nil
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
