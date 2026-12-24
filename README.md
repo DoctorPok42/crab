@@ -73,7 +73,15 @@ export CRAB_PASSWORD=...   # only for --password
 ## Develop
 
 ```sh
-go test ./...
+go test ./...        # unit tests, against a fake CrabS3
+e2e/run.sh           # end-to-end, against a real one
 ```
+
+`e2e/run.sh` starts a throwaway CrabS3 (Postgres, RustFS and the `doctorpok/crabs3:latest` image, see `e2e/compose.yml`) with Kiri, or Docker when Kiri is not installed. It seeds a user and a token, runs the real `crab` binary against it, then removes everything.
+
+- `KEEP=1 e2e/run.sh` leaves the stack up to poke at it on <http://localhost:3300> (not 3000, so it runs next to a CrabS3 dev server).
+- `CRABS3_IMAGE=doctorpok/crabs3:<sha> e2e/run.sh` tests another published CrabS3 build. For one built locally, add `CRABS3_PLATFORM=linux/arm64 CRAB_E2E_PULL=0` (on Apple Silicon).
+- The stack needs CrabS3 with `S3_STORAGE_CLASS` support: RustFS refuses CrabS3's default storage class.
+- CI runs it on every pull request and every Monday, to catch a CrabS3 change that breaks crab.
 
 The API `crab` uses is documented in [CrabS3/doc/api-cli.md](https://github.com/DoctorPok42/CrabS3/blob/main/doc/api-cli.md).
