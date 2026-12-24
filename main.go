@@ -16,11 +16,13 @@ Usage:
   crab login [--url URL]   save your instance URL and access token
   crab send FILE... [--expire 7d] [--max 3] [--password] [--email ADDR [--message TEXT]] [-v]
                            upload files under one link, print and copy it; rerun to resume
+  crab secret [FILE] [--expire 1d] [--views 1] [--password]
+                           store a short text (typed, piped or from FILE), print and copy its link
   crab version
 
 Environment (CI, no keychain):
   CRAB_URL, CRAB_TOKEN     both set: used instead of the saved login
-  CRAB_PASSWORD            password for send --password, instead of asking
+  CRAB_PASSWORD            password for --password, instead of asking
 `
 
 func main() {
@@ -43,6 +45,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return login(args[1:], stdin, stdout)
 	case "send":
 		return send(args[1:], stdin, stdout, stderr)
+	case "secret":
+		return secret(args[1:], stdin, stdout, stderr)
 	case "version", "--version":
 		fmt.Fprintln(stdout, version)
 		return nil

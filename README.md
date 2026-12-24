@@ -2,8 +2,6 @@
 
 Send files and secrets to your [CrabS3](https://github.com/DoctorPok42/CrabS3) instance from the terminal.
 
-> Work in progress: `crab login` and `crab send` work. `crab secret` is coming.
-
 ## Install
 
 ```sh
@@ -46,6 +44,22 @@ In a terminal you get a live progress bar (speed, time left, and the whole batch
 
 Folders are refused: send their files (`crab send site/*`) or an archive. Two files with the same name are refused too, since the link only shows names.
 
+## Share a secret
+
+A secret is a short text shown once (or `--views` times), then gone.
+
+```sh
+echo "db password" | crab secret                # from a pipe
+crab secret .env --expire 3d --views 2          # from a file
+crab secret --password                          # typed, hidden (one line)
+```
+
+- Defaults: expires in 1 day, opened once. `--expire` is in whole days.
+- From a file, the content goes as is: a private key keeps its final newline. From a pipe, the newline `echo` adds is dropped.
+- Text only, up to 64 kB. For anything bigger or binary, use `crab send --password`.
+- With a pipe, `--password` reads `CRAB_PASSWORD`, since stdin is taken.
+- CrabS3 stores secrets as plain text on the server: it hides them from the link's visitors, not from the instance's admin.
+
 ## In CI
 
 There is no keychain in CI. Set both variables instead (one alone is an error); they take priority over a saved login:
@@ -53,7 +67,7 @@ There is no keychain in CI. Set both variables instead (one alone is an error); 
 ```sh
 export CRAB_URL=https://crabs3.example.com
 export CRAB_TOKEN=...
-export CRAB_PASSWORD=...   # only for send --password
+export CRAB_PASSWORD=...   # only for --password
 ```
 
 ## Develop
