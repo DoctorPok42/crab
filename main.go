@@ -14,23 +14,26 @@ const usage = `crab: send files and secrets to CrabS3
 
 Usage:
   crab login [--url URL]   save your instance URL and access token
+  crab send FILE... [--expire 7d] [--max 3] [--password] [--email ADDR [--message TEXT]] [-v]
+                           upload files under one link, print and copy it; rerun to resume
   crab version
 
 Environment (CI, no keychain):
   CRAB_URL, CRAB_TOKEN     both set: used instead of the saved login
+  CRAB_PASSWORD            password for send --password, instead of asking
 `
 
 func main() {
 	if bi, ok := debug.ReadBuildInfo(); ok && version == "dev" && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
 		version = bi.Main.Version // go install …@vX.Y.Z
 	}
-	if err := run(os.Args[1:], os.Stdin, os.Stdout); err != nil {
-		fmt.Fprintln(os.Stderr, "crab:", err)
+	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintln(os.Stderr, newConsole(os.Stderr).paint("31", "crab:"), err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string, stdin io.Reader, stdout io.Writer) error {
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		fmt.Fprint(stdout, usage)
 		return nil
@@ -38,6 +41,8 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	switch args[0] {
 	case "login":
 		return login(args[1:], stdin, stdout)
+	case "send":
+		return send(args[1:], stdin, stdout, stderr)
 	case "version", "--version":
 		fmt.Fprintln(stdout, version)
 		return nil

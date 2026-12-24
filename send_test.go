@@ -1,0 +1,560 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeCrabS3 implements the upload routes of CrabS3/doc/api-cli.md in memory, for several files.
+// File k gets id "file-k" and upload tokens "tok-k-1" (start) then "tok-k-2", "tok-k-3"… (each resume).
+type fakeCrabS3 struct {
+	mu          sync.Mutex
+	chunkSize   int64
+	minPassword int             // security_file_password_min_length, 0 = not exposed
+	duplicate   bool            // dedupe-check answers duplicate: true
+	failPart    string          // "file-k:n" answers 500
+	failRoute   string          // route answering 500, e.g. "multipart/complete"
+	expired     map[string]bool // upload tokens the part route rejects with 401
+	slow        string          // route that answers too late, e.g. "multipart/finish"
+	files       int
+	gen         map[string]int            // fileID → last token generation
+	parts       map[string]map[int][]byte // fileID → part number → bytes
+	names       map[string]string         // fileID → filename from start
+	folders     map[string]string         // fileID → folder from start
+	completed   map[string]map[string]any // fileID → complete body
+	calls       []string
+	finished    []string // folderIds sent to finish
+}
+
+func newFake(t *testing.T, chunkSize int64) (*fakeCrabS3, *httptest.Server) {
+	f := &fakeCrabS3{
+		chunkSize: chunkSize, expired: map[string]bool{}, gen: map[string]int{},
+		parts: map[string]map[int][]byte{}, names: map[string]string{}, folders: map[string]string{},
+		completed: map[string]map[string]any{},
+	}
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	t.Setenv("CRAB_URL", srv.URL)
+	t.Setenv("CRAB_TOKEN", "good")
+	return f, srv
+}
+
+func (f *fakeCrabS3) token(fileID string) string {
+	f.gen[fileID]++
+	return fmt.Sprintf("tok-%s-%d", strings.TrimPrefix(fileID, "file-"), f.gen[fileID])
+}
+
+func (f *fakeCrabS3) uploaded(fileID string) []map[string]any {
+	var up []map[string]any
+	for n, b := range f.parts[fileID] {
+		up = append(up, map[string]any{"PartNumber": n, "ETag": fmt.Sprintf(`"e%d"`, n), "Size": len(b)})
+	}
+	return up
+}
+
+func (f *fakeCrabS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/api/upload/"), "/api/")
+	if f.slow == name {
+		time.Sleep(300 * time.Millisecond)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, name)
+	if f.failRoute == name {
+		http.Error(w, `{"error":"Internal Server Error"}`, http.StatusInternalServerError)
+		return
+	}
+	if name != "multipart/part" && r.Header.Get("Authorization") != "Bearer good" {
+		http.Error(w, `{"error":"Unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+	var body map[string]any
+	if r.Header.Get("Content-Type") == "application/json" {
+		json.NewDecoder(r.Body).Decode(&body)
+	}
+	reply := func(v any) { json.NewEncoder(w).Encode(v) }
+	fail := func(status int, msg string) { http.Error(w, `{"error":"`+msg+`"}`, status) }
+
+	switch name {
+	case "settings":
+		if f.minPassword == 0 {
+			reply(map[string]any{"settings": map[string]any{}})
+			return
+		}
+		reply(map[string]any{"settings": map[string]any{"security_file_password_min_length": f.minPassword}})
+	case "dedupe-check":
+		reply(map[string]any{"duplicate": f.duplicate})
+	case "multipart/start":
+		f.files++
+		id := fmt.Sprintf("file-%d", f.files)
+		f.names[id], _ = url.PathUnescape(r.Header.Get("X-Filename"))
+		f.folders[id] = r.Header.Get("X-Folder-Id")
+		f.parts[id] = map[int][]byte{}
+		reply(map[string]any{"fileId": id, "uploadId": "up-" + id, "token": f.token(id), "chunkSize": f.chunkSize})
+	case "multipart/part":
+		tok := r.Header.Get("X-Upload-Token")
+		var k, gen int
+		if _, err := fmt.Sscanf(tok, "tok-%d-%d", &k, &gen); err != nil {
+			fail(http.StatusBadRequest, "Missing required headers")
+			return
+		}
+		if f.expired[tok] {
+			fail(http.StatusUnauthorized, "Invalid or expired upload token")
+			return
+		}
+		id, n := fmt.Sprintf("file-%d", k), 0
+		fmt.Sscanf(r.Header.Get("X-Part-Number"), "%d", &n)
+		if f.failPart == fmt.Sprintf("%s:%d", id, n) {
+			fail(http.StatusInternalServerError, "Internal Server Error")
+			return
+		}
+		f.parts[id][n], _ = io.ReadAll(r.Body)
+		reply(map[string]any{"etag": fmt.Sprintf(`"e%d"`, n)})
+	case "multipart/resume":
+		id := r.Header.Get("X-File-Id")
+		switch {
+		case f.parts[id] == nil:
+			fail(http.StatusNotFound, "No resumable upload found")
+		case f.completed[id] != nil:
+			fail(http.StatusConflict, "Upload already completed")
+		default:
+			reply(map[string]any{"fileId": id, "uploadId": "up-" + id, "token": f.token(id), "chunkSize": f.chunkSize, "uploadedParts": f.uploaded(id)})
+		}
+	case "multipart/complete":
+		f.completed[body["fileId"].(string)] = body
+		reply(map[string]any{"folderId": body["folderId"]})
+	case "multipart/finish":
+		f.finished = append(f.finished, body["folderId"].(string))
+		reply(map[string]any{"message": "Upload finished successfully"})
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// assembled returns the bytes the server received for a file, in part order.
+func (f *fakeCrabS3) assembled(fileID string) string {
+	var out []byte
+	for n := 1; f.parts[fileID][n] != nil; n++ {
+		out = append(out, f.parts[fileID][n]...)
+	}
+	return string(out)
+}
+
+func (f *fakeCrabS3) meta(fileID string) map[string]any {
+	return f.completed[fileID]["metadata"].(map[string]any)
+}
+
+func (f *fakeCrabS3) count(name string) int {
+	c := 0
+	for _, n := range f.calls {
+		if n == name {
+			c++
+		}
+	}
+	return c
+}
+
+func writeFile(t *testing.T, name, content string) string {
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func sendCmd(args ...string) (stdout string, err error) {
+	var out bytes.Buffer
+	err = run(append([]string{"send"}, args...), strings.NewReader(""), &out, io.Discard)
+	return out.String(), err
+}
+
+func setup(t *testing.T) {
+	isolate(t)
+	t.Setenv("CRAB_PASSWORD", "")
+	retryDelay = 0
+	copyToClipboard = func(string) bool { return true }
+}
+
+func TestSendUploadsAllPartsAndPrintsLink(t *testing.T) {
+	setup(t)
+	f, srv := newFake(t, 4)
+	path := writeFile(t, "my report.txt", "hello crab!") // 11 bytes → 3 parts of 4
+
+	out, err := sendCmd(path, "--expire", "7d", "--max", "3") // flags after the file
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := f.assembled("file-1"); got != "hello crab!" {
+		t.Errorf("server got %q", got)
+	}
+	if len(f.parts["file-1"]) != 3 {
+		t.Errorf("sent %d parts, want 3", len(f.parts["file-1"]))
+	}
+	if f.names["file-1"] != "my report.txt" {
+		t.Errorf("X-Filename = %q", f.names["file-1"])
+	}
+	meta := f.meta("file-1")
+	if meta["expireAfter"] != "7" || meta["maxDownloads"] != "3" || meta["filename"] != "my report.txt" || meta["size"] != "11" {
+		t.Errorf("complete metadata = %v", meta)
+	}
+	folder := f.folders["file-1"]
+	if len(f.finished) != 1 || f.finished[0] != folder || f.completed["file-1"]["folderId"] != folder {
+		t.Errorf("folder ids differ: start %q, finish %v", folder, f.finished)
+	}
+	if want := srv.URL + "/file/" + folder + "\n"; out != want {
+		t.Errorf("stdout = %q, want %q", out, want)
+	}
+	entries, _ := os.ReadDir(filepath.Join(os.Getenv("XDG_CACHE_HOME"), "crab"))
+	if len(entries) != 0 {
+		t.Errorf("resume state left behind after success: %v", entries)
+	}
+}
+
+func TestSendLeavesDefaultsToTheInstance(t *testing.T) {
+	setup(t)
+	f, _ := newFake(t, 100)
+	if _, err := sendCmd(writeFile(t, "a.txt", "x")); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"expireAfter", "maxDownloads", "password", "emailRecipient"} {
+		if _, ok := f.meta("file-1")[k]; ok {
+			t.Errorf("%s sent without its flag: %v", k, f.meta("file-1"))
+		}
+	}
+}
+
+func TestSendSeveralFilesUnderOneLink(t *testing.T) {
+	setup(t)
+	f, srv := newFake(t, 4)
+	a, b, c := writeFile(t, "a.txt", "aaaaaa"), writeFile(t, "b.txt", "bb"), writeFile(t, "c.bin", "cccccccccc")
+
+	out, err := sendCmd(a, "--max", "2", b, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.files != 3 || len(f.finished) != 1 {
+		t.Fatalf("files = %d, finish calls = %d", f.files, len(f.finished))
+	}
+	folder := f.finished[0]
+	want := map[string]string{"file-1": "aaaaaa", "file-2": "bb", "file-3": "cccccccccc"}
+	for id, content := range want {
+		if f.folders[id] != folder || f.assembled(id) != content || f.meta(id)["maxDownloads"] != "2" {
+			t.Errorf("%s: folder %q, content %q, meta %v", id, f.folders[id], f.assembled(id), f.meta(id))
+		}
+	}
+	if out != srv.URL+"/file/"+folder+"\n" {
+		t.Errorf("stdout = %q", out)
+	}
+}
+
+func TestSendBatchResumesWhereItStopped(t *testing.T) {
+	setup(t)
+	f, srv := newFake(t, 4)
+	a, b := writeFile(t, "a.txt", "aaaa"), writeFile(t, "b.bin", "0123456789AB") // b: 3 parts
+
+	f.failPart = "file-2:3"
+	if _, err := sendCmd(a, b); err == nil || !strings.Contains(err.Error(), "b.bin: part 3/3") || !strings.Contains(err.Error(), "run the same command again") {
+		t.Fatalf("err = %v", err)
+	}
+	folder := f.folders["file-1"]
+	// Nothing was completed, so nothing of the batch shows on the instance (Ctrl-C at 16/17 leaves no 16 files).
+	if f.count("multipart/complete") != 0 || len(f.finished) != 0 {
+		t.Fatalf("the interrupted batch completed files: %v", f.calls)
+	}
+
+	f.failPart, f.calls = "", nil
+	out, err := sendCmd(a, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a.txt has all its bytes on the server: resumed, nothing re-sent. b.bin sends only its last part.
+	// Then both are completed together.
+	if f.count("multipart/start") != 0 || f.count("multipart/resume") != 2 || f.count("multipart/part") != 1 || f.count("multipart/complete") != 2 {
+		t.Errorf("second run calls = %v", f.calls)
+	}
+	if f.assembled("file-1") != "aaaa" {
+		t.Errorf("a.txt content %q", f.assembled("file-1"))
+	}
+	if f.assembled("file-2") != "0123456789AB" || len(f.finished) != 1 || f.finished[0] != folder {
+		t.Errorf("content %q, finish %v, want folder %q", f.assembled("file-2"), f.finished, folder)
+	}
+	if out != srv.URL+"/file/"+folder+"\n" {
+		t.Errorf("the link changed on resume: %q", out)
+	}
+}
+
+func TestSendMarksAFileCompletedByAnInterruptedRun(t *testing.T) {
+	setup(t)
+	f, srv := newFake(t, 100)
+	path := writeFile(t, "a.txt", "abc")
+	hash, _ := contentHash(strings.NewReader("abc"))
+	key := batchKey([]*item{{name: "a.txt", hash: hash}})
+	f.parts["file-9"], f.completed["file-9"] = map[int][]byte{}, map[string]any{} // completed, but the run died before saving it
+	saveState(key, state{URL: srv.URL, FolderID: "kept", Files: []fileState{{FileID: "file-9"}}})
+
+	out, err := sendCmd(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.count("multipart/start") != 0 || f.count("multipart/complete") != 0 || out != srv.URL+"/file/kept\n" {
+		t.Errorf("calls = %v, stdout = %q", f.calls, out)
+	}
+}
+
+func TestSendStartsOverWhenServerForgotTheUpload(t *testing.T) {
+	setup(t)
+	f, srv := newFake(t, 100)
+	path := writeFile(t, "a.txt", "abc")
+	hash, _ := contentHash(strings.NewReader("abc"))
+	saveState(batchKey([]*item{{name: "a.txt", hash: hash}}), state{URL: srv.URL, FolderID: "old", Files: []fileState{{FileID: "gone"}}})
+
+	if _, err := sendCmd(path); err != nil {
+		t.Fatal(err)
+	}
+	if f.count("multipart/resume") != 1 || f.count("multipart/start") != 1 || f.assembled("file-1") != "abc" {
+		t.Errorf("calls = %v", f.calls)
+	}
+}
+
+func TestSendDuplicateSkipsUpload(t *testing.T) {
+	setup(t)
+	f, srv := newFake(t, 100)
+	f.duplicate = true
+
+	out, err := sendCmd(writeFile(t, "a.txt", "abc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.count("multipart/start") != 0 || f.count("multipart/part") != 0 || len(f.finished) != 1 {
+		t.Errorf("calls = %v", f.calls)
+	}
+	if want := srv.URL + "/file/" + f.finished[0] + "\n"; out != want {
+		t.Errorf("stdout = %q", out)
+	}
+}
+
+func TestSendPasswordAndEmail(t *testing.T) {
+	setup(t)
+	f, _ := newFake(t, 100)
+	f.minPassword = 8
+	t.Setenv("CRAB_PASSWORD", "correct horse")
+
+	if _, err := sendCmd(writeFile(t, "a.txt", "abc"), "--password", "--email", "bob@x.fr", "--message", "voilà"); err != nil {
+		t.Fatal(err)
+	}
+	meta := f.meta("file-1")
+	if meta["password"] != "correct horse" || meta["emailRecipient"] != "bob@x.fr" || meta["emailMessage"] != "voilà" {
+		t.Errorf("complete metadata = %v", meta)
+	}
+}
+
+func TestSendChecksPasswordLengthBeforeUploading(t *testing.T) {
+	setup(t)
+	f, _ := newFake(t, 100)
+	f.minPassword = 8
+	t.Setenv("CRAB_PASSWORD", "short")
+
+	_, err := sendCmd(writeFile(t, "a.txt", "abc"), "--password")
+	if err == nil || !strings.Contains(err.Error(), "at least 8 characters") {
+		t.Fatalf("err = %v", err)
+	}
+	if f.count("multipart/start") != 0 || f.count("dedupe-check") != 0 {
+		t.Errorf("uploaded despite a short password: %v", f.calls)
+	}
+}
+
+func TestSendPasswordNeedsATerminalOrEnv(t *testing.T) {
+	setup(t)
+	newFake(t, 100)
+	_, err := sendCmd(writeFile(t, "a.txt", "abc"), "--password") // stdin is not a terminal, no CRAB_PASSWORD
+	if err == nil || !strings.Contains(err.Error(), "CRAB_PASSWORD") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestSendRenewsAnExpiredUploadToken(t *testing.T) {
+	setup(t)
+	f, _ := newFake(t, 4)
+	f.expired["tok-1-1"] = true // the token from start has expired; resume hands out tok-1-2
+
+	if _, err := sendCmd(writeFile(t, "a.bin", "0123456789AB")); err != nil {
+		t.Fatal(err)
+	}
+	if f.count("multipart/resume") != 1 || f.assembled("file-1") != "0123456789AB" {
+		t.Errorf("calls = %v, content %q", f.calls, f.assembled("file-1"))
+	}
+}
+
+func TestSendGivesUpWhenRenewedTokenIsRejectedToo(t *testing.T) {
+	setup(t)
+	f, _ := newFake(t, 4)
+	f.expired["tok-1-1"], f.expired["tok-1-2"] = true, true
+
+	_, err := sendCmd(writeFile(t, "a.bin", "0123456789AB"))
+	if err == nil || !strings.Contains(err.Error(), "run the same command again") {
+		t.Fatalf("err = %v", err)
+	}
+	if f.count("multipart/resume") != 1 {
+		t.Errorf("token renewed %d times, want 1", f.count("multipart/resume"))
+	}
+}
+
+func TestSendFailsInsteadOfHangingOnASilentServer(t *testing.T) {
+	setup(t)
+	f, _ := newFake(t, 100)
+	f.slow = "multipart/finish"
+	responseTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { responseTimeout = 6 * time.Minute })
+
+	_, err := sendCmd(writeFile(t, "a.txt", "abc"))
+	if err == nil || !strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestSendRejectsBadInput(t *testing.T) {
+	setup(t)
+	newFake(t, 100)
+	file := writeFile(t, "a.txt", "abc")
+	cases := map[string][]string{
+		"usage":      {},
+		"same name":  {file, writeFile(t, "a.txt", "other")},
+		"empty":      {writeFile(t, "e.txt", "")},
+		"folder":     {t.TempDir()},
+		"missing":    {"/nope/missing.txt"},
+		"hours":      {file, "--expire", "12h"},
+		"zero":       {file, "--expire", "0"},
+		"negative":   {file, "--max", "-1"},
+		"bad email":  {file, "--email", "bob"},
+		"no email":   {file, "--message", "hi"},
+		"one is bad": {file, "/nope/missing.txt"},
+	}
+	for name, args := range cases {
+		if _, err := sendCmd(args...); err == nil {
+			t.Errorf("%s: accepted %v", name, args)
+		}
+	}
+}
+
+func TestNewUUIDIsV4(t *testing.T) {
+	id := newUUID()
+	if len(id) != 36 || id[14] != '4' || !strings.ContainsAny(id[19:20], "89ab") || id == newUUID() {
+		t.Errorf("newUUID() = %q", id)
+	}
+}
+
+func sendCmdStderr(args ...string) (string, error) {
+	var errOut bytes.Buffer
+	err := run(append([]string{"send"}, args...), strings.NewReader(""), io.Discard, &errOut)
+	return errOut.String(), err
+}
+
+func TestSendBatchOutputIsShortUnlessVerbose(t *testing.T) {
+	setup(t)
+	newFake(t, 4)
+	files := []string{writeFile(t, "a.txt", "aaaaaa"), writeFile(t, "b.txt", "bb"), writeFile(t, "c.txt", "c")}
+
+	quiet, err := sendCmdStderr(files...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(quiet, "✓ Sent") != 1 || !strings.Contains(quiet, "✓ Sent 3 files") || strings.Contains(quiet, "Sent a.txt") {
+		t.Errorf("default batch output:\n%s", quiet)
+	}
+	// a.txt has 2 parts: its progress still shows in plain mode; 1-part files stay silent.
+	if !strings.Contains(quiet, "[1/3] a.txt part 2/2") || strings.Contains(quiet, "b.txt part") {
+		t.Errorf("plain progress lines:\n%s", quiet)
+	}
+
+	verbose, err := sendCmdStderr(append(files, "-v")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Sent a.txt", "Sent b.txt", "Sent c.txt", "[2/3] b.txt part 1/1"} {
+		if !strings.Contains(verbose, want) {
+			t.Errorf("verbose output misses %q:\n%s", want, verbose)
+		}
+	}
+	if strings.Contains(verbose, "Sent 3 files") {
+		t.Errorf("verbose output has the batch summary too:\n%s", verbose)
+	}
+}
+
+func TestSendBatchSummaryCountsFilesAlreadyThere(t *testing.T) {
+	setup(t)
+	f, _ := newFake(t, 100)
+	f.duplicate = true
+
+	out, err := sendCmdStderr(writeFile(t, "a.txt", "a"), writeFile(t, "b.txt", "b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "Sent 2 files") || !strings.Contains(out, "2 already there") || strings.Contains(out, "a.txt already") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestSendCompletesTheBatchOnlyAtTheEnd(t *testing.T) {
+	setup(t)
+	f, _ := newFake(t, 100)
+	if _, err := sendCmd(writeFile(t, "a.txt", "a"), writeFile(t, "b.txt", "b"), writeFile(t, "c.txt", "c")); err != nil {
+		t.Fatal(err)
+	}
+	// Every byte goes up first; completes come after the last part, then finish.
+	lastPart, firstComplete := -1, -1
+	for i, c := range f.calls {
+		if c == "multipart/part" {
+			lastPart = i
+		}
+		if c == "multipart/complete" && firstComplete < 0 {
+			firstComplete = i
+		}
+	}
+	if firstComplete < lastPart || f.count("multipart/complete") != 3 || f.calls[len(f.calls)-1] != "multipart/finish" {
+		t.Errorf("calls = %v", f.calls)
+	}
+}
+
+func TestSendFinalStepFailureSaysToRunAgain(t *testing.T) {
+	for _, route := range []string{"multipart/complete", "multipart/finish"} {
+		t.Run(route, func(t *testing.T) {
+			setup(t)
+			f, _ := newFake(t, 100)
+			f.failRoute = route
+			_, err := sendCmd(writeFile(t, "a.txt", "a"), writeFile(t, "b.txt", "b"))
+			if err == nil || !strings.Contains(err.Error(), "run the same command again to finish") {
+				t.Errorf("err = %v", err)
+			}
+		})
+	}
+}
+
+func TestSendDoesNotClaimToResumeAnotherInstancesBatch(t *testing.T) {
+	setup(t)
+	newFake(t, 100)
+	a, b := writeFile(t, "a.txt", "a"), writeFile(t, "b.txt", "b")
+	ha, _ := contentHash(strings.NewReader("a"))
+	hb, _ := contentHash(strings.NewReader("b"))
+	key := batchKey([]*item{{name: "a.txt", hash: ha}, {name: "b.txt", hash: hb}})
+	saveState(key, state{URL: "https://other.example.com", FolderID: "x", Files: make([]fileState, 2)})
+
+	out, err := sendCmdStderr(a, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "Resuming") {
+		t.Errorf("claims to resume a batch from another instance:\n%s", out)
+	}
+}

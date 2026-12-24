@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,13 +11,15 @@ import (
 	"github.com/zalando/go-keyring"
 )
 
-// isolate gives each test an empty config dir and an in-memory keychain.
+// isolate gives each test empty config and cache dirs and an in-memory keychain.
 func isolate(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
 	t.Setenv("XDG_CONFIG_HOME", dir)
 	t.Setenv("AppData", dir)
+	t.Setenv("XDG_CACHE_HOME", dir)
+	t.Setenv("LocalAppData", dir)
 	t.Setenv("CRAB_URL", "")
 	t.Setenv("CRAB_TOKEN", "")
 	keyring.MockInit()
@@ -45,7 +48,7 @@ func TestLoginSavesURLAndToken(t *testing.T) {
 	srv := fakeInstance(t)
 	var out bytes.Buffer
 
-	err := run([]string{"login"}, strings.NewReader(srv.URL+"/\ngood\n"), &out)
+	err := run([]string{"login"}, strings.NewReader(srv.URL+"/\ngood\n"), &out, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +66,7 @@ func TestLoginRejectsBadTokenAndSavesNothing(t *testing.T) {
 	isolate(t)
 	srv := fakeInstance(t)
 
-	err := run([]string{"login", "--url", srv.URL}, strings.NewReader("bad\n"), &bytes.Buffer{})
+	err := run([]string{"login", "--url", srv.URL}, strings.NewReader("bad\n"), &bytes.Buffer{}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "token rejected") {
 		t.Fatalf("err = %v", err)
 	}
@@ -79,7 +82,7 @@ func TestLoginRefusesNonCrabS3Answer(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	err := run([]string{"login", "--url", srv.URL}, strings.NewReader("good\n"), &bytes.Buffer{})
+	err := run([]string{"login", "--url", srv.URL}, strings.NewReader("good\n"), &bytes.Buffer{}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "CrabS3 instance") {
 		t.Fatalf("err = %v", err)
 	}
@@ -107,7 +110,7 @@ func TestEnvNeedsBothVariables(t *testing.T) {
 
 func TestLoginHelpIsNotAnError(t *testing.T) {
 	var out bytes.Buffer
-	if err := run([]string{"login", "-h"}, strings.NewReader(""), &out); err != nil {
+	if err := run([]string{"login", "-h"}, strings.NewReader(""), &out, io.Discard); err != nil {
 		t.Errorf("err = %v", err)
 	}
 	if !strings.Contains(out.String(), "-url") {
@@ -143,7 +146,7 @@ func TestNormalizeURL(t *testing.T) {
 }
 
 func TestUnknownCommand(t *testing.T) {
-	if err := run([]string{"nope"}, strings.NewReader(""), &bytes.Buffer{}); err == nil {
+	if err := run([]string{"nope"}, strings.NewReader(""), &bytes.Buffer{}, io.Discard); err == nil {
 		t.Error("unknown command accepted")
 	}
 }

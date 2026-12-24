@@ -18,9 +18,14 @@ type client struct {
 }
 
 func newClient(url, token string) *client {
-	// No global timeout: part uploads can be long. Each request carries the context it needs.
-	return &client{url: url, token: token, http: &http.Client{}}
+	// No total timeout: a big part can take long to send. But once sent, the server answers within
+	// 300 s (the part route's maxDuration), so waiting longer for the reply means the connection is dead.
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.ResponseHeaderTimeout = responseTimeout
+	return &client{url: url, token: token, http: &http.Client{Transport: t}}
 }
+
+var responseTimeout = 6 * time.Minute
 
 // do sends a request with the access token and decodes a JSON answer into out (if not nil).
 func (c *client) do(req *http.Request, out any) error {
@@ -46,6 +51,22 @@ func (c *client) do(req *http.Request, out any) error {
 	return nil
 }
 
+// statusError is an error answer from the instance; callers check status to decide what to do.
+type statusError struct {
+	status int
+	msg    string
+}
+
+func (e *statusError) Error() string {
+	switch e.status {
+	case http.StatusUnauthorized:
+		return fmt.Sprintf("token rejected (%s), run crab login", e.msg)
+	case http.StatusForbidden:
+		return fmt.Sprintf("forbidden (%s): does the token have the write scope?", e.msg)
+	}
+	return fmt.Sprintf("HTTP %d: %s", e.status, e.msg)
+}
+
 func apiError(status int, body []byte) error {
 	var e struct {
 		Error string `json:"error"`
@@ -54,16 +75,10 @@ func apiError(status int, body []byte) error {
 	if json.Unmarshal(body, &e) == nil && e.Error != "" {
 		msg = e.Error
 	}
-	switch status {
-	case http.StatusUnauthorized:
-		return fmt.Errorf("token rejected (%s), run crab login", msg)
-	case http.StatusForbidden:
-		return fmt.Errorf("forbidden (%s): does the token have the write scope?", msg)
-	}
 	if len(msg) > 200 {
 		msg = msg[:200] + "…"
 	}
-	return fmt.Errorf("HTTP %d: %s", status, msg)
+	return &statusError{status: status, msg: msg}
 }
 
 type me struct {
