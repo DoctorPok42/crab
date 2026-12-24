@@ -1,0 +1,49 @@
+# Release on a v* tag (see .github/workflows/release.yml); try it locally with
+# goreleaser release --snapshot --clean
+version: 2
+
+before:
+  hooks:
+    - go mod tidy
+    - go test ./...
+
+builds:
+  - env:
+      - CGO_ENABLED=0 # go-keyring needs no cgo: `security` on macOS, D-Bus on Linux, wincred on Windows
+    goos: [darwin, linux, windows]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X main.version={{.Version}}"]
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files: [LICENSE, NOTICE, README.md]
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  use: github
+  filters:
+    exclude: ["^test", "^chore", "^docs", "^ci"]
+
+homebrew_casks:
+  - name: crab
+    binaries: [crab]
+    homepage: https://github.com/DoctorPok42/crab
+    description: Send files and secrets to CrabS3 from the terminal
+    license: Apache-2.0
+    repository:
+      owner: DoctorPok42
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    hooks:
+      post:
+        # The binary is not notarized: without this, macOS refuses to run it.
+        install_steps: |
+          if OS.mac?
+            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/crab"]
+          end
