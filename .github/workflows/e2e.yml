@@ -1,0 +1,27 @@
+name: e2e
+
+# crab against the latest published CrabS3: on each change here, and every Monday,
+# since CrabS3 moves on its own and could break the API crab relies on.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: e2e/run.sh
+        env:
+          CRAB_E2E_ENGINE: docker

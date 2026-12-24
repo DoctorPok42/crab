@@ -1,0 +1,53 @@
+# A throwaway CrabS3 for the end-to-end tests: Postgres, RustFS (S3) and the published image.
+# Nothing is persisted; run.sh brings it up and tears it down.
+name: crab-e2e
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: crab
+      POSTGRES_PASSWORD: crab
+      POSTGRES_DB: crabs3
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "crab"]
+      interval: 2s
+      retries: 30
+
+  s3:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: e2e-access
+      RUSTFS_SECRET_KEY: e2e-secret-key
+
+  bucket:
+    image: amazon/aws-cli:latest
+    depends_on: [s3]
+    environment:
+      AWS_ACCESS_KEY_ID: e2e-access
+      AWS_SECRET_ACCESS_KEY: e2e-secret-key
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: ["sh", "-c", "until aws --endpoint-url http://s3:9000 s3api head-bucket --bucket crabs3 2>/dev/null || aws --endpoint-url http://s3:9000 s3 mb s3://crabs3; do sleep 1; done"]
+
+  web:
+    image: ${CRABS3_IMAGE:-doctorpok/crabs3:latest}
+    platform: ${CRABS3_PLATFORM:-linux/amd64} # the published image is amd64 only
+    depends_on:
+      db:
+        condition: service_healthy
+      bucket:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql://crab:crab@db:5432/crabs3
+      S3_ENDPOINT: http://s3:9000
+      S3_ACCESS_KEY_ID: e2e-access
+      S3_SECRET_ACCESS_KEY: e2e-secret-key
+      S3_BUCKET_NAME: crabs3
+      S3_REGION: us-east-1
+      S3_STORAGE_CLASS: STANDARD # RustFS refuses CrabS3's default, EXPRESS_ONEZONE
+      BASE_URL: http://localhost:3300
+      JWT_SECRET: e2e-jwt-secret-not-for-production
+      COOKIE_SECURE: "false"
+      CLAMAV_HOST: 127.0.0.1 # no ClamAV here: run.sh turns scanning off
+    ports:
+      - "127.0.0.1:3300:3000" # 3000 is taken by CrabS3 in development
