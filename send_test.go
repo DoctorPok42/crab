@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,27 +21,28 @@ import (
 // fakeCrabS3 implements the upload routes of CrabS3/doc/api-cli.md in memory, for several files.
 // File k gets id "file-k" and upload tokens "tok-k-1" (start) then "tok-k-2", "tok-k-3"… (each resume).
 type fakeCrabS3 struct {
-	mu          sync.Mutex
-	chunkSize   int64
-	minPassword int             // security_file_password_min_length, 0 = not exposed
-	maxViews    int             // security_secret_max_views, 0 = not exposed
-	duplicate   bool            // dedupe-check answers duplicate: true
-	failPart    string          // "file-k:n" answers 500
-	failRoute   string          // route answering 500, e.g. "multipart/complete"
-	expired     map[string]bool // upload tokens the part route rejects with 401
-	slow        string          // route that answers too late, e.g. "multipart/finish"
-	partDelay   time.Duration   // each part takes this long, outside the lock, so parallel parts overlap
-	inFlight    atomic.Int32    // parts being received right now
-	maxInFlight atomic.Int32    // the most parts received at once
-	files       int
-	gen         map[string]int            // fileID → last token generation
-	parts       map[string]map[int][]byte // fileID → part number → bytes
-	names       map[string]string         // fileID → filename from start
-	folders     map[string]string         // fileID → folder from start
-	completed   map[string]map[string]any // fileID → complete body
-	calls       []string
-	finished    []string       // folderIds sent to finish
-	secret      map[string]any // body sent to secret/upload
+	mu            sync.Mutex
+	chunkSize     int64
+	minPassword   int             // security_file_password_min_length, 0 = not exposed
+	maxViews      int             // security_secret_max_views, 0 = not exposed
+	duplicate     bool            // dedupe-check answers duplicate: true
+	failPart      string          // "file-k:n" answers 500
+	failRoute     string          // route answering 500, e.g. "multipart/complete"
+	expired       map[string]bool // upload tokens the part route rejects with 401
+	slow          string          // route that answers too late, e.g. "multipart/finish"
+	partDelay     time.Duration   // each part takes this long, outside the lock, so parallel parts overlap
+	completeDelay time.Duration   // same for each complete
+	inFlight      atomic.Int32    // parts being received right now
+	maxInFlight   atomic.Int32    // the most parts received at once
+	files         int
+	gen           map[string]int            // fileID → last token generation
+	parts         map[string]map[int][]byte // fileID → part number → bytes
+	names         map[string]string         // fileID → filename from start
+	folders       map[string]string         // fileID → folder from start
+	completed     map[string]map[string]any // fileID → complete body
+	calls         []string
+	finished      []string       // folderIds sent to finish
+	secret        map[string]any // body sent to secret/upload
 }
 
 func newFake(t *testing.T, chunkSize int64) (*fakeCrabS3, *httptest.Server) {
@@ -69,17 +71,35 @@ func (f *fakeCrabS3) uploaded(fileID string) []map[string]any {
 	return up
 }
 
+func (f *fakeCrabS3) delayOf(route string) time.Duration {
+	switch route {
+	case "multipart/part":
+		return f.partDelay
+	case "multipart/complete":
+		return f.completeDelay
+	}
+	return 0
+}
+
+// hold makes a request take d, outside the lock, and records the most requests received at once.
+func (f *fakeCrabS3) hold(d time.Duration) {
+	now := f.inFlight.Add(1)
+	defer f.inFlight.Add(-1)
+	for m := f.maxInFlight.Load(); now > m; m = f.maxInFlight.Load() {
+		if f.maxInFlight.CompareAndSwap(m, now) {
+			break
+		}
+	}
+	time.Sleep(d)
+}
+
 func (f *fakeCrabS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/api/upload/"), "/api/")
 	if f.slow == name {
 		time.Sleep(300 * time.Millisecond)
 	}
-	if name == "multipart/part" && f.partDelay > 0 {
-		now := f.inFlight.Add(1)
-		defer f.inFlight.Add(-1)
-		for m := f.maxInFlight.Load(); now > m && !f.maxInFlight.CompareAndSwap(m, now); m = f.maxInFlight.Load() {
-		}
-		time.Sleep(f.partDelay)
+	if d := f.delayOf(name); d > 0 {
+		f.hold(d)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -242,7 +262,8 @@ func TestSendUploadsAllPartsAndPrintsLink(t *testing.T) {
 	if out != want {
 		t.Errorf("stdout = %q, want %q", out, want)
 	}
-	entries, _ := os.ReadDir(filepath.Join(os.Getenv("XDG_CACHE_HOME"), "crab"))
+	statePath, _ := statePath("any") // not XDG_CACHE_HOME: macOS keeps caches under $HOME/Library/Caches
+	entries, _ := os.ReadDir(filepath.Dir(statePath))
 	if len(entries) != 0 {
 		t.Errorf("resume state left behind after success: %v", entries)
 	}
@@ -662,7 +683,7 @@ func TestSendFolderKeepsItsTree(t *testing.T) {
 		t.Errorf("calls = %v", f.calls)
 	}
 	// .git, .DS_Store, empty.txt and link.txt
-	if !strings.Contains(stderr, "4 hidden, empty or special files left out") {
+	if !strings.Contains(stderr, "4 entries left out (hidden, empty, unreadable or special)") {
 		t.Errorf("stderr = %q", stderr)
 	}
 }
@@ -688,5 +709,113 @@ func TestSendResumeOutputNamesFilesAlreadySentAndTheFinish(t *testing.T) {
 	}
 	if strings.Contains(stderr, "0 B in") || strings.Contains(stderr, "Resuming: 1/1") {
 		t.Errorf("a file already sent got a bar line:\n%s", stderr)
+	}
+}
+
+func TestSendCompletesFilesInParallelAndKeepsTheState(t *testing.T) {
+	setup(t)
+	for _, tc := range []struct {
+		args            []string
+		atLeast, atMost int32
+	}{
+		{nil, 2, 4},
+		{[]string{"--jobs", "1"}, 1, 1},
+	} {
+		f, _ := newFake(t, 100)
+		f.completeDelay = 20 * time.Millisecond
+		var args []string
+		for i := range 6 {
+			args = append(args, writeFile(t, fmt.Sprintf("f%d.txt", i), fmt.Sprintf("content %d", i)))
+		}
+		if _, err := sendCmd(append(args, tc.args...)...); err != nil {
+			t.Fatal(err)
+		}
+		if f.count("multipart/complete") != 6 || len(f.finished) != 1 {
+			t.Errorf("%v: calls = %v", tc.args, f.calls)
+		}
+		if m := f.maxInFlight.Load(); m < tc.atLeast || m > tc.atMost {
+			t.Errorf("%v: %d completes at once, want %d to %d", tc.args, m, tc.atLeast, tc.atMost)
+		}
+	}
+}
+
+func TestSendFolderThroughASymlink(t *testing.T) {
+	dir := mkTree(t, "real", map[string]string{"a.txt": "alpha", "sub/b.txt": "bravo"})
+	link := filepath.Join(t.TempDir(), "photos")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	items, _, err := openItems([]string{link})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, it := range items {
+		names = append(names, it.name)
+	}
+	if fmt.Sprint(names) != "[photos/a.txt photos/sub/b.txt]" { // the name the person typed, not the target's
+		t.Errorf("names = %v", names)
+	}
+}
+
+func TestSendFolderLeavesUnreadableFilesOut(t *testing.T) {
+	if os.Getuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("file permissions do not stop this user")
+	}
+	dir := mkTree(t, "proj", map[string]string{"ok.txt": "fine", "secret.txt": "no"})
+	if err := os.Chmod(filepath.Join(dir, "secret.txt"), 0); err != nil {
+		t.Fatal(err)
+	}
+	items, ignored, err := openItems([]string{dir})
+	if err != nil || len(items) != 1 || items[0].name != "proj/ok.txt" || ignored != 1 {
+		t.Errorf("items %v, ignored %d, err %v", items, ignored, err)
+	}
+}
+
+func TestSendRefusesAPathTooLongForTheHeader(t *testing.T) {
+	maxNameLen = 20
+	t.Cleanup(func() { maxNameLen = 4000 })
+	dir := mkTree(t, "proj", map[string]string{"a-file-with-a-long-name.txt": "x"})
+	if _, _, err := openItems([]string{dir}); err == nil || !strings.Contains(err.Error(), "too long") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestSendFolderLeavesUnreadableFoldersOut(t *testing.T) {
+	if os.Getuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("file permissions do not stop this user")
+	}
+	dir := mkTree(t, "proj", map[string]string{"ok/a.txt": "fine", "locked/b.txt": "no"})
+	locked := filepath.Join(dir, "locked")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) }) // so the temp dir can be removed
+	items, ignored, err := openItems([]string{dir})
+	if err != nil || len(items) != 1 || items[0].name != "proj/ok/a.txt" || ignored != 1 {
+		t.Errorf("items %v, ignored %d, err %v", items, ignored, err)
+	}
+}
+
+func TestSaveStateReplacesTheFileWithoutLeavingATemporaryOne(t *testing.T) {
+	setup(t)
+	for _, folder := range []string{"first", "second"} {
+		if err := saveState("k", state{URL: "u", FolderID: folder}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st, ok := loadState("k"); !ok || st.FolderID != "second" {
+		t.Errorf("state = %+v, %v", st, ok)
+	}
+	path, _ := statePath("k") // not XDG_CACHE_HOME: macOS keeps caches under $HOME/Library/Caches
+	cacheFiles := func() int { entries, _ := os.ReadDir(filepath.Dir(path)); return len(entries) }
+	if n := cacheFiles(); n != 1 {
+		t.Errorf("cache holds %d files, want only the state", n)
+	}
+
+	os.WriteFile(path+".tmp", []byte("cut"), 0o600) // a run killed while saving
+	removeState("k")
+	if n := cacheFiles(); n != 0 {
+		t.Errorf("removeState left %d files behind", n)
 	}
 }

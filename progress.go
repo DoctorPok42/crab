@@ -74,7 +74,9 @@ func (c *console) dim(s string) string { return c.paint("2", s) }
 func (c *console) spin(text func() string) (stop func()) {
 	if !c.tty {
 		c.info("%s", text())
-		return func() {}
+		return func() {
+			// nothing animates without a terminal, so there is nothing to stop
+		}
 	}
 	quit, ended := make(chan struct{}), make(chan struct{})
 	go func() {
