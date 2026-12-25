@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -148,5 +152,74 @@ func TestNormalizeURL(t *testing.T) {
 func TestUnknownCommand(t *testing.T) {
 	if err := run([]string{"nope"}, strings.NewReader(""), &bytes.Buffer{}, io.Discard); err == nil {
 		t.Error("unknown command accepted")
+	}
+}
+
+func loginWith(t *testing.T, srvURL string, args ...string) string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := run(append([]string{"login", "--url", srvURL}, args...), strings.NewReader("good\n"), &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	return out.String()
+}
+
+func savedConfig(t *testing.T) (config, os.FileMode) {
+	t.Helper()
+	path, _ := configPath()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	var c config
+	json.Unmarshal(data, &c)
+	return c, info.Mode().Perm()
+}
+
+// A server, a container or an SSH session on Linux has no keychain: the token goes in the config file.
+func TestLoginWithoutAKeychainKeepsTheTokenInTheConfigFile(t *testing.T) {
+	isolate(t)
+	keyring.MockInitWithError(errors.New("no Secret Service on the bus"))
+	srv := fakeInstance(t)
+	path, _ := configPath() // already there and readable by all, e.g. restored by a dotfiles tool
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	os.WriteFile(path, []byte(`{"url":"https://old.example.com"}`), 0o644)
+
+	out := loginWith(t, srv.URL)
+	if !strings.Contains(out, "plain text") || !strings.Contains(out, "no Secret Service") {
+		t.Errorf("no warning about plain text storage: %q", out)
+	}
+	c, perm := savedConfig(t)
+	if c.Token != "good" || perm != 0o600 {
+		t.Errorf("config token %q, mode %o", c.Token, perm)
+	}
+	if url, token, err := loadLogin(); err != nil || url != srv.URL || token != "good" {
+		t.Errorf("loadLogin() = %q, %q, %v", url, token, err)
+	}
+}
+
+func TestLoginInsecureStorageSkipsTheKeychainAndANormalLoginMovesBack(t *testing.T) {
+	isolate(t)
+	srv := fakeInstance(t)
+
+	if out := loginWith(t, srv.URL, "--insecure-storage"); !strings.Contains(out, "--insecure-storage") {
+		t.Errorf("output = %q", out)
+	}
+	if c, _ := savedConfig(t); c.Token != "good" {
+		t.Errorf("config token %q", c.Token)
+	}
+	if _, err := keyring.Get(keyringService, srv.URL); err == nil {
+		t.Error("--insecure-storage wrote to the keychain too")
+	}
+
+	if out := loginWith(t, srv.URL); strings.Contains(out, "plain text") {
+		t.Errorf("a normal login warned: %q", out)
+	}
+	if c, _ := savedConfig(t); c.Token != "" {
+		t.Errorf("the token stayed in the file after a keychain login: %q", c.Token)
+	}
+	if _, token, err := loadLogin(); err != nil || token != "good" {
+		t.Errorf("loadLogin() = %q, %v", token, err)
 	}
 }

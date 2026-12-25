@@ -4,13 +4,34 @@ Send files and secrets to your [CrabS3](https://github.com/DoctorPok42/CrabS3) i
 
 ## Install
 
+**macOS** (or Linux with Homebrew):
+
 ```sh
 brew install doctorpok42/tap/crab
 ```
 
-Or download a binary from [Releases](https://github.com/DoctorPok42/crab/releases), or build it with `go install github.com/DoctorPok42/crab@latest`.
+**Linux and macOS, one line** (downloads the latest release and checks its checksum; installs to `/usr/local/bin`, or `~/.local/bin` without the rights):
 
-Releases are cut by pushing a `v*` tag: `.github/workflows/release.yml` runs GoReleaser (`.goreleaser.yaml`), which publishes the binaries and updates [homebrew-tap](https://github.com/DoctorPok42/homebrew-tap).
+```sh
+curl -fsSL https://raw.githubusercontent.com/DoctorPok42/crab/main/install.sh | sh
+```
+
+`CRAB_VERSION=0.3.0` picks a version, `CRAB_INSTALL_DIR=…` a folder. Read [install.sh](install.sh) first if you prefer.
+
+**Linux packages**, attached to each [release](https://github.com/DoctorPok42/crab/releases) (amd64 and arm64):
+
+```sh
+sudo apt install ./crab_*_linux_amd64.deb                    # Debian, Ubuntu
+sudo dnf install ./crab_*_linux_amd64.rpm                    # Fedora, RHEL
+sudo pacman -U ./crab_*_linux_amd64.pkg.tar.zst              # Arch
+sudo apk add --allow-untrusted ./crab_*_linux_amd64.apk      # Alpine (the package is not signed)
+```
+
+They do not update themselves: install the next one the same way.
+
+**Anywhere else**: a binary from [Releases](https://github.com/DoctorPok42/crab/releases), or `go install github.com/DoctorPok42/crab@latest`.
+
+Releases are cut by pushing a `v*` tag: `.github/workflows/release.yml` runs GoReleaser (`.goreleaser.yaml`), which publishes the binaries and Linux packages and updates [homebrew-tap](https://github.com/DoctorPok42/homebrew-tap).
 
 ## Log in
 
@@ -24,6 +45,8 @@ crab login --url https://crabs3.example.com
 `crab` checks the token against the instance, then saves:
 - the token in the system keychain (macOS Keychain, Windows Credential Manager, or Secret Service on Linux);
 - the URL in `crab/config.json`, in your user config folder.
+
+**No keychain** (a Linux server, a container, an SSH session): like `gh`, crab stores the token in that same `config.json` instead, readable only by you (mode 600), and says so. `--insecure-storage` does this on purpose. A later `crab login` on a machine with a keychain moves the token back into it.
 
 Plain `http://` is refused except on `localhost`, so the token never travels in clear.
 

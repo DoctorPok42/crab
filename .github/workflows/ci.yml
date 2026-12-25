@@ -20,3 +20,14 @@ jobs:
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./... && go vet -tags e2e ./...
       - run: go test ./...
+
+  # install.sh against the latest release: it relies on the archive names GoReleaser publishes.
+  install:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: CRAB_INSTALL_DIR="$RUNNER_TEMP/bin" sh install.sh
+      - run: '"$RUNNER_TEMP/bin/crab" version'
