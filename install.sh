@@ -64,6 +64,11 @@ main() {
     esac
   fi
   version=${version#v}
+  # The version ends up in a URL and a file name, and comes from the environment or from a redirect: only
+  # what a release number is made of, so nothing else can be smuggled into them.
+  case "$version" in
+    "" | *[!0-9A-Za-z.+-]*) fail "invalid version '$version'" ;;
+  esac
 
   archive="crab_${version}_${os}_${arch}.tar.gz"
   base="https://github.com/$repo/releases/download/v$version"
