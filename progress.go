@@ -19,12 +19,17 @@ type console struct {
 	color bool
 	mu    sync.Mutex // the HTTP transport reads request bodies, hence draws the bar, from its own goroutine
 	shown bool       // a bar frame is on the current line
+	fd    int        // the terminal, to fit frames to its width
 }
 
 func newConsole(w io.Writer) *console {
 	f, ok := w.(*os.File)
 	tty := ok && term.IsTerminal(int(f.Fd()))
-	return &console{w: w, tty: tty, color: tty && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"}
+	c := &console{w: w, tty: tty, color: tty && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb", fd: -1}
+	if tty {
+		c.fd = int(f.Fd())
+	}
+	return c
 }
 
 func (c *console) paint(code, s string) string {
@@ -49,14 +54,76 @@ func (c *console) println(mark, format string, a ...any) {
 	fmt.Fprintf(c.w, "%s %s\n", mark, fmt.Sprintf(format, a...))
 }
 
+// draw replaces the current line with frame, cut to the terminal width: a frame that wrapped
+// would leave its first lines behind, since \r only goes back to the start of the last one.
 func (c *console) draw(frame string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if cols, _, err := term.GetSize(c.fd); err == nil && cols > 1 {
+		frame = fit(frame, cols-1) // not the last column: some terminals wrap on it
+	}
 	fmt.Fprint(c.w, "\r\x1b[K"+frame)
 	c.shown = true
 }
 
 func (c *console) dim(s string) string { return c.paint("2", s) }
+
+// spin animates text on the line until stop, which leaves its last value as an info line. text is
+// read at each frame, so it can count. Without a terminal it prints the info line right away.
+// stop may be called more than once.
+func (c *console) spin(text func() string) (stop func()) {
+	if !c.tty {
+		c.info("%s", text())
+		return func() {}
+	}
+	quit, ended := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(ended)
+		frames := []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+		tick := time.NewTicker(80 * time.Millisecond)
+		defer tick.Stop()
+		for i := 0; ; i++ {
+			c.draw("  " + c.paint("36", string(frames[i%len(frames)])) + " " + text())
+			select {
+			case <-quit:
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(quit)
+			<-ended
+			c.info("%s", text())
+		})
+	}
+}
+
+// fit cuts s to n visible characters, color codes not counted.
+// shortcut: counts runes, so wide characters (CJK, emoji) in a file name may still wrap; measure display width if that shows up.
+func fit(s string, n int) string {
+	var out strings.Builder
+	visible, inEscape, colored := 0, false, false
+	for _, r := range s {
+		switch {
+		case r == '\x1b':
+			inEscape, colored = true, true
+		case inEscape:
+			inEscape = !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z')
+		case visible == n:
+			if colored {
+				out.WriteString("\x1b[0m")
+			}
+			return out.String()
+		default:
+			visible++
+		}
+		out.WriteRune(r)
+	}
+	return out.String()
+}
 
 // bar tracks bytes through a long step (hashing, sending) and redraws at most every 100 ms.
 type bar struct {

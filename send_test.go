@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -28,6 +29,9 @@ type fakeCrabS3 struct {
 	failRoute   string          // route answering 500, e.g. "multipart/complete"
 	expired     map[string]bool // upload tokens the part route rejects with 401
 	slow        string          // route that answers too late, e.g. "multipart/finish"
+	partDelay   time.Duration   // each part takes this long, outside the lock, so parallel parts overlap
+	inFlight    atomic.Int32    // parts being received right now
+	maxInFlight atomic.Int32    // the most parts received at once
 	files       int
 	gen         map[string]int            // fileID → last token generation
 	parts       map[string]map[int][]byte // fileID → part number → bytes
@@ -69,6 +73,13 @@ func (f *fakeCrabS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/api/upload/"), "/api/")
 	if f.slow == name {
 		time.Sleep(300 * time.Millisecond)
+	}
+	if name == "multipart/part" && f.partDelay > 0 {
+		now := f.inFlight.Add(1)
+		defer f.inFlight.Add(-1)
+		for m := f.maxInFlight.Load(); now > m && !f.maxInFlight.CompareAndSwap(m, now); m = f.maxInFlight.Load() {
+		}
+		time.Sleep(f.partDelay)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -444,17 +455,20 @@ func TestSendRejectsBadInput(t *testing.T) {
 	newFake(t, 100)
 	file := writeFile(t, "a.txt", "abc")
 	cases := map[string][]string{
-		"usage":      {},
-		"same name":  {file, writeFile(t, "a.txt", "other")},
-		"empty":      {writeFile(t, "e.txt", "")},
-		"folder":     {t.TempDir()},
-		"missing":    {"/nope/missing.txt"},
-		"hours":      {file, "--expire", "12h"},
-		"zero":       {file, "--expire", "0"},
-		"negative":   {file, "--max", "-1"},
-		"bad email":  {file, "--email", "bob"},
-		"no email":   {file, "--message", "hi"},
-		"one is bad": {file, "/nope/missing.txt"},
+		"usage":             {},
+		"same name":         {file, writeFile(t, "a.txt", "other")},
+		"empty":             {writeFile(t, "e.txt", "")},
+		"no file in folder": {mkTree(t, "proj", map[string]string{".hidden": "x", "empty.txt": ""})},
+		"same folder":       {mkTree(t, "proj", map[string]string{"a.txt": "1"}), mkTree(t, "proj", map[string]string{"a.txt": "2"})},
+		"no jobs":           {file, "--jobs", "0"},
+		"many jobs":         {file, "--jobs", "17"},
+		"missing":           {"/nope/missing.txt"},
+		"hours":             {file, "--expire", "12h"},
+		"zero":              {file, "--expire", "0"},
+		"negative":          {file, "--max", "-1"},
+		"bad email":         {file, "--email", "bob"},
+		"no email":          {file, "--message", "hi"},
+		"one is bad":        {file, "/nope/missing.txt"},
 	}
 	for name, args := range cases {
 		if _, err := sendCmd(args...); err == nil {
@@ -571,5 +585,108 @@ func TestSendDoesNotClaimToResumeAnotherInstancesBatch(t *testing.T) {
 	}
 	if strings.Contains(out, "Resuming") {
 		t.Errorf("claims to resume a batch from another instance:\n%s", out)
+	}
+}
+
+// mkTree makes a folder named name holding files (relative path → content) and returns its path.
+func mkTree(t *testing.T, name string, files map[string]string) string {
+	root := filepath.Join(t.TempDir(), name)
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for rel, content := range files {
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func TestSendPartsInParallelUpToJobs(t *testing.T) {
+	setup(t)
+	content := strings.Repeat("0123456789", 4) // 40 bytes → 10 parts of 4
+	for _, tc := range []struct {
+		args            []string
+		atLeast, atMost int32
+	}{
+		{nil, 2, 4}, // default --jobs 4
+		{[]string{"--jobs", "1"}, 1, 1},
+	} {
+		f, _ := newFake(t, 4)
+		f.partDelay = 20 * time.Millisecond
+		if _, err := sendCmd(append([]string{writeFile(t, "a.bin", content)}, tc.args...)...); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.assembled("file-1"); got != content {
+			t.Errorf("%v: server got %q", tc.args, got)
+		}
+		if m := f.maxInFlight.Load(); m < tc.atLeast || m > tc.atMost {
+			t.Errorf("%v: %d parts at once, want %d to %d", tc.args, m, tc.atLeast, tc.atMost)
+		}
+	}
+}
+
+func TestSendFolderKeepsItsTree(t *testing.T) {
+	setup(t)
+	f, _ := newFake(t, 4)
+	dir := mkTree(t, "proj", map[string]string{
+		"a.txt":         "alpha",
+		"sub/b.txt":     "bravo!",
+		"sub/deep/c.md": "charlie",
+		".git/config":   "hidden folder",
+		".DS_Store":     "hidden file",
+		"empty.txt":     "",
+	})
+	if err := os.Symlink(filepath.Join(dir, "a.txt"), filepath.Join(dir, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	extra := writeFile(t, "notes.txt", "loose file")
+
+	stderr, err := sendCmdStderr(dir, extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for id, name := range f.names {
+		got[name] = f.assembled(id)
+	}
+	want := map[string]string{"proj/a.txt": "alpha", "proj/sub/b.txt": "bravo!", "proj/sub/deep/c.md": "charlie", "notes.txt": "loose file"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("server got %v, want %v", got, want)
+	}
+	if f.count("multipart/complete") != 4 || len(f.finished) != 1 {
+		t.Errorf("calls = %v", f.calls)
+	}
+	// .git, .DS_Store, empty.txt and link.txt
+	if !strings.Contains(stderr, "4 hidden, empty or special files left out") {
+		t.Errorf("stderr = %q", stderr)
+	}
+}
+
+func TestSendResumeOutputNamesFilesAlreadySentAndTheFinish(t *testing.T) {
+	setup(t)
+	f, _ := newFake(t, 4)
+	a, b := writeFile(t, "a.txt", "aaaa"), writeFile(t, "b.bin", "0123456789AB")
+	f.failPart = "file-2:3"
+	if _, err := sendCmd(a, b); err == nil {
+		t.Fatal("the cut went unnoticed")
+	}
+
+	f.failPart = ""
+	stderr, err := sendCmdStderr(a, b, "-v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"a.txt already on the server", "Resuming: 2/3 parts", "Finishing 2 files on the instance"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr misses %q:\n%s", want, stderr)
+		}
+	}
+	if strings.Contains(stderr, "0 B in") || strings.Contains(stderr, "Resuming: 1/1") {
+		t.Errorf("a file already sent got a bar line:\n%s", stderr)
 	}
 }
