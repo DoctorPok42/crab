@@ -278,6 +278,29 @@ func TestSendFolderKeepsItsTree(t *testing.T) {
 	}
 }
 
+func TestSendManyFilesInParallel(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "photos")
+	os.MkdirAll(dir, 0o700)
+	files := map[string][]byte{}
+	for i := range 12 {
+		name := fmt.Sprintf("img%02d.jpg", i)
+		path, data := randomFile(t, name, 1000+i*777)
+		os.Rename(path, filepath.Join(dir, name))
+		files["photos/"+name] = data
+	}
+	r := run{home: t.TempDir(), url: baseURL}
+
+	link, stderr, err := r.crab(t, "send", dir, "--expire", "1d")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, stderr)
+	}
+	for name, data := range files {
+		if status, got := download(t, lastSegment(link), name, ""); status != http.StatusOK || !bytes.Equal(got, data) {
+			t.Errorf("%s: HTTP %d, same content: %v", name, status, bytes.Equal(got, data))
+		}
+	}
+}
+
 func TestSecretOpensOnceAndKeepsAFileAsIs(t *testing.T) {
 	key := "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n"
 	path := filepath.Join(t.TempDir(), "id_ed25519")

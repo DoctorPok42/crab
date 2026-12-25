@@ -68,43 +68,30 @@ func TestSummary(t *testing.T) {
 	}
 }
 
-func TestBatchBarShowsRankAndTotal(t *testing.T) {
+func TestSharedBarCountsFilesAndKeepsSkippedBytesOutOfTheSpeed(t *testing.T) {
 	c := &console{w: &bytes.Buffer{}, tty: true, fd: -1}
-	b := c.bar("[2/3] b.bin", 200, 0).inBatch(500, 100, 100, time.Now()) // a.txt (100 B) done, c.pdf (200 B) to come
-	b.done = 50
+	b := c.bar("send 0/3 files", 300, 0)
+	b.skipBytes(100) // a file the instance already had
+	b.add(30)
+	b.add(20) // parts of two files, reported from their own goroutines
+	b.setLabel("send 1/3 files")
 	line := b.line()
-	for _, want := range []string{"[2/3] b.bin", " 25%", "50 B / 200 B", "total 150 B / 500 B"} {
+	for _, want := range []string{"send 1/3 files", " 50%", "150 B / 300 B"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("missing %q in %q", want, line)
 		}
 	}
-}
-
-func TestBatchBarPlainLinesNameTheFile(t *testing.T) {
-	var out bytes.Buffer
-	b := newConsole(&out).bar("[2/3] b.bin", 8, 0).inBatch(20, 4, 4, time.Now())
-	b.set(8)
-	b.plain(1, 1)
-	if !strings.Contains(out.String(), "[2/3] b.bin part 1/1 · 8 B / 8 B") {
-		t.Errorf("plain = %q", out.String())
+	if b.done-b.base != 50 {
+		t.Errorf("the speed counts %d bytes, want the 50 sent by this run", b.done-b.base)
 	}
 }
 
-// Between two files the bar must stay on screen: it is only erased when a message replaces it.
-func TestQuietBarStaysUntilAMessageReplacesIt(t *testing.T) {
+func TestPlainfPrintsOnlyWithoutATerminal(t *testing.T) {
 	var out bytes.Buffer
-	c := &console{w: &out, tty: true, fd: -1}
-	b := c.bar("[1/2] a.txt", 10, 0).inBatch(20, 0, 0, time.Now())
-	b.quiet = true
-	b.set(5)
-	b.set(10) // throttled: not drawn, but finish shows it
-	b.finish("Sent a.txt")
-	if s := out.String(); strings.HasSuffix(s, "\r\x1b[K") || !strings.Contains(s, "100%") {
-		t.Errorf("the bar was erased after the file: %q", s)
-	}
-	c.ok("Sent 2 files")
-	if s := out.String(); !strings.HasSuffix(s, "100%  10 B / 10 B  · total 10 B / 20 B  0 B/s · … left\r\x1b[K✓ Sent 2 files\n") {
-		t.Errorf("the message did not replace the bar: %q", s)
+	(&console{w: &out, fd: -1}).plainf("  %s part %d/%d", "a.bin", 1, 2)
+	(&console{w: &out, tty: true, fd: -1}).plainf("never shown")
+	if out.String() != "  a.bin part 1/2\n" {
+		t.Errorf("output = %q", out.String())
 	}
 }
 
@@ -143,5 +130,14 @@ func TestSpinAnimatesThenLeavesAnInfoLine(t *testing.T) {
 	plain.spin(func() string { return "Resuming the previous upload" })()
 	if out.String() != "› Resuming the previous upload\n" {
 		t.Errorf("plain output = %q", out.String())
+	}
+}
+
+func TestBarPastItsTotalStaysAt100Percent(t *testing.T) {
+	c := &console{w: &bytes.Buffer{}, tty: true, fd: -1}
+	b := c.bar("hash", 10, 0)
+	b.set(25) // the file grew while it was read
+	if line := b.line(); !strings.Contains(line, "100%") {
+		t.Errorf("line = %q", line)
 	}
 }

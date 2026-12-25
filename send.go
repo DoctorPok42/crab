@@ -108,7 +108,7 @@ func parseSendArgs(args []string, stderr io.Writer) (sendOptions, error) {
 	fs.StringVar(&o.message, "message", "", "message added to the email (needs --email)")
 	fs.BoolVar(&o.verbose, "verbose", false, "one line per file")
 	fs.BoolVar(&o.verbose, "v", false, "short for --verbose")
-	fs.IntVar(&o.jobs, "jobs", 4, "parts, then file completions, sent at the same time, 1 to 16")
+	fs.IntVar(&o.jobs, "jobs", 4, "requests in flight at once (files, parts, completions), 1 to 16")
 
 	var err error
 	if o.paths, err = parsePositionals(fs, args); err != nil {
@@ -176,10 +176,25 @@ func hashItems(con *console, items []*item) (int64, error) {
 // item is one file of the batch. It is opened only while read, so a folder of thousands of files
 // does not run out of file descriptors.
 type item struct {
-	name string // shown on the link; "folder/sub/file" for a file found in a folder
-	path string
-	size int64
-	hash string
+	name    string // shown on the link; "folder/sub/file" for a file found in a folder
+	path    string
+	size    int64
+	hash    string
+	modTime time.Time // when the hash was taken, to notice a file rewritten while it is sent
+}
+
+// unchanged fails when the file was rewritten since it was hashed: the bytes sent would not match the hash
+// CrabS3 deduplicates on. shortcut: compares size and modification time, so a rewrite inside one clock tick
+// of the file system (1-2 s on some) goes unseen; hash again after sending if that matters.
+func (it *item) unchanged() error {
+	info, err := os.Stat(it.path)
+	if err != nil {
+		return err
+	}
+	if info.Size() != it.size || !info.ModTime().Equal(it.modTime) {
+		return errors.New("changed while it was being sent: run the command again once it stops changing")
+	}
+	return nil
 }
 
 func (it *item) hashFile(onRead func(int64)) error {
@@ -188,8 +203,19 @@ func (it *item) hashFile(onRead func(int64)) error {
 		return err
 	}
 	defer f.Close()
-	it.hash, err = contentHash(&countingReader{r: f, onRead: onRead})
-	return err
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	it.modTime = info.ModTime()
+	r := &countingReader{r: f, onRead: onRead}
+	if it.hash, err = contentHash(r); err != nil {
+		return err
+	}
+	if r.n != it.size { // the hash would not match the bytes sent, and CrabS3 deduplicates on it
+		return errors.New("changed while it was being read: run the command again once it stops changing")
+	}
+	return nil
 }
 
 // openItems lists the files to send: each FILE, and every file under each FOLDER, named by its path
@@ -373,15 +399,19 @@ type batch struct {
 	items []*item
 	key   string
 	st    state
-	total int64      // bytes of every file, for the batch progress
-	jobs  int        // parts of one file, then file completions, sent at the same time
-	mu    sync.Mutex // guards st while completions run in parallel
+	total int64 // bytes of every file, for the batch progress
+	// jobs is how many requests are in flight at once: files are sent by min(jobs, files) workers,
+	// and each worker sends partJobs parts of its file at a time, so the total stays near jobs.
+	jobs, partJobs int
+	mu             sync.Mutex // guards st: files are sent in parallel
+	shared         *bar       // the one bar of a batch of several files; nil for a single file
+	finished       atomic.Int32
 	// detailed prints a line per file (one file, or --verbose); otherwise one bar and one summary for the batch.
 	detailed  bool
-	sent      int64     // bytes actually sent by this run
-	startedAt time.Time // when this run started sending
-	skipped   int       // files already sent or already on the instance
-	stopSpin  func()    // ends the resume spinner, if one runs
+	sent      atomic.Int64 // bytes actually sent by this run
+	startedAt time.Time    // when this run started sending
+	skipped   atomic.Int32 // files already sent or already on the instance
+	stopSpin  func()       // ends the resume spinner, if one runs
 }
 
 // endSpin ends the resume spinner before anything else takes the line.
@@ -440,26 +470,74 @@ func (b *batch) run() (folderID string, err error) {
 	b.st = st
 
 	b.startedAt = time.Now()
-	var before int64 // bytes of the files already handled, done or skipped
-	var toComplete []*pending
-	for i, it := range b.items {
-		p, err := b.sendFile(i, it, before)
-		before += it.size
-		if err != nil {
-			return "", b.named(it, err)
-		}
-		if p != nil {
-			toComplete = append(toComplete, p)
-		}
+	toComplete, err := b.sendFiles()
+	if err != nil {
+		return "", err
 	}
 	if err := b.completeAll(toComplete); err != nil {
 		return "", fmt.Errorf("%w (run the same command again to finish)", err)
 	}
-	if !b.detailed {
+	if len(b.items) > 1 {
 		b.printSummary()
 	}
 	removeState(b.key)
 	return b.st.FolderID, nil
+}
+
+// sendFiles sends every file, min(jobs, files) at a time, and returns the ones that still need a complete,
+// in the order of the command line. A batch of several files shares one progress bar.
+func (b *batch) sendFiles() ([]*pending, error) {
+	workers := min(b.jobs, len(b.items))
+	b.partJobs = max(1, b.jobs/workers)
+	if len(b.items) > 1 {
+		b.shared = b.con.bar(b.filesLabel(0), b.total, 0)
+	}
+	order := make([]int, len(b.items))
+	for i := range order {
+		order[i] = i
+	}
+	queued := make([]*pending, len(b.items)) // each worker fills its own index
+	err := forEachParallel(workers, order, func(i int) error {
+		p, err := b.sendFile(i, b.items[i])
+		if err != nil {
+			return b.named(b.items[i], err)
+		}
+		queued[i] = p
+		return nil
+	})
+	if err != nil {
+		if b.shared != nil {
+			b.shared.abort()
+		}
+		return nil, err
+	}
+	var toComplete []*pending
+	for _, p := range queued {
+		if p != nil {
+			toComplete = append(toComplete, p)
+		}
+	}
+	return toComplete, nil
+}
+
+func (b *batch) filesLabel(done int32) string {
+	return fmt.Sprintf("send %d/%d files", done, len(b.items))
+}
+
+// fileDone counts a file on the shared bar; credit is the bytes of the file that no part reported.
+func (b *batch) fileDone(credit int64) {
+	if b.shared != nil {
+		b.shared.skipBytes(credit)
+		b.shared.setLabel(b.filesLabel(b.finished.Add(1)))
+	}
+}
+
+// mark records a change to one file's state and saves it. Files are sent in parallel, so under the lock.
+func (b *batch) mark(i int, set func(*fileState)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	set(&b.st.Files[i])
+	b.save()
 }
 
 // completeAll makes the batch show up on the instance, only now that every byte is sent:
@@ -495,9 +573,9 @@ func (b *batch) completeAll(toComplete []*pending) error {
 
 // printSummary is the one line a batch leaves without --verbose.
 func (b *batch) printSummary() {
-	line := fmt.Sprintf("Sent %d files %s", len(b.items), b.con.dim(throughput(b.sent, b.sent, time.Since(b.startedAt))))
-	if b.skipped > 0 {
-		line += b.con.dim(fmt.Sprintf(" · %d already there", b.skipped))
+	line := fmt.Sprintf("Sent %d files %s", len(b.items), b.con.dim(throughput(b.sent.Load(), b.sent.Load(), time.Since(b.startedAt))))
+	if n := b.skipped.Load(); n > 0 {
+		line += b.con.dim(fmt.Sprintf(" · %d already there", n))
 	}
 	b.con.ok("%s", line)
 }
@@ -534,27 +612,18 @@ type pending struct {
 // sendFile sends the bytes of one file, picking up where a previous run stopped. It does not complete it:
 // a file appears on the instance only once completed, and run completes the whole batch at the end.
 // It returns nil when the file needs no complete (already done, or deduplicated).
-func (b *batch) sendFile(i int, it *item, before int64) (*pending, error) {
+func (b *batch) sendFile(i int, it *item) (*pending, error) {
 	fst := &b.st.Files[i]
 	if fst.Done {
-		b.skip("%s already sent", it.name)
+		b.skip(it, "already sent")
 		return nil, nil
 	}
 
 	var sess session
 	if fst.FileID != "" {
+		var skip bool
 		var err error
-		sess, err = b.fetchSession(fst.FileID)
-		var se *statusError
-		switch {
-		case errors.As(err, &se) && se.status == http.StatusConflict: // completed, but the run stopped before saving it
-			b.skipped++
-			fst.Done = true
-			b.save()
-			return nil, nil
-		case errors.As(err, &se) && (se.status == http.StatusNotFound || se.status == http.StatusGone):
-			fst.FileID = "" // the server forgot it: start this file over
-		case err != nil:
+		if sess, skip, err = b.resumeSession(i, it); skip || err != nil {
 			return nil, err
 		}
 	}
@@ -565,46 +634,64 @@ func (b *batch) sendFile(i int, it *item, before int64) (*pending, error) {
 			return nil, err
 		}
 		if dup {
-			b.skip("%s already on the instance: linked, nothing re-sent", it.name)
-			fst.Done = true
-			b.save()
+			b.mark(i, markDone)
+			b.skip(it, "already on the instance: linked, nothing re-sent")
 			return nil, nil
 		}
 		if sess, err = b.start(it); err != nil {
 			return nil, err
 		}
-		fst.FileID = sess.FileID
-		b.save()
+		b.mark(i, func(f *fileState) { f.FileID = sess.FileID })
 	}
 
-	parts, err := b.sendParts(it, fst.FileID, sess, i, before)
+	parts, err := b.sendParts(it, fst.FileID, sess)
 	if err != nil {
 		return nil, fmt.Errorf("%w (run the same command again to resume)", err)
+	}
+	if err := it.unchanged(); err != nil {
+		return nil, err
 	}
 	return &pending{i: i, uploadID: sess.UploadID, parts: parts}, nil
 }
 
+func markDone(f *fileState) { f.Done = true }
+
+// resumeSession asks where an earlier upload of the file stands. skip is true when it needs nothing more;
+// when the server forgot the upload, the file's id is cleared so the caller starts it over.
+func (b *batch) resumeSession(i int, it *item) (sess session, skip bool, err error) {
+	sess, err = b.fetchSession(b.st.Files[i].FileID)
+	var se *statusError
+	switch {
+	case errors.As(err, &se) && se.status == http.StatusConflict: // completed, but the run stopped before saving it
+		b.mark(i, markDone)
+		b.skip(it, "")
+		return sess, true, nil
+	case errors.As(err, &se) && (se.status == http.StatusNotFound || se.status == http.StatusGone):
+		b.mark(i, func(f *fileState) { f.FileID = "" })
+		return sess, false, nil
+	}
+	return sess, false, err
+}
+
 // complete turns a sent file into a real file on the instance, and records it so a rerun skips it.
 func (b *batch) complete(p *pending) error {
-	it, fst := b.items[p.i], &b.st.Files[p.i]
+	it := b.items[p.i]
 	if err := b.c.postJSON("/api/upload/multipart/complete", map[string]any{
-		"fileId": fst.FileID, "folderId": b.st.FolderID, "uploadId": p.uploadID, "parts": p.parts, "metadata": b.metaFor(it),
+		"fileId": b.st.Files[p.i].FileID, "folderId": b.st.FolderID, "uploadId": p.uploadID, "parts": p.parts, "metadata": b.metaFor(it),
 	}, nil); err != nil {
 		return err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	fst.Done = true
-	b.save()
+	b.mark(p.i, markDone)
 	return nil
 }
 
 // skip counts a file that needs no upload, and names it when the output is detailed.
-func (b *batch) skip(format string, a ...any) {
-	b.skipped++
-	if b.detailed {
-		b.con.ok(format, a...)
+func (b *batch) skip(it *item, why string) {
+	b.skipped.Add(1)
+	if b.detailed && why != "" {
+		b.con.ok("%s %s", it.name, why)
 	}
+	b.fileDone(it.size)
 }
 
 // fetchSession asks the server where an upload stands; it also hands out a fresh upload token.
@@ -678,10 +765,8 @@ func (p *partPlan) parts() []part {
 	return parts
 }
 
-// sendParts sends the parts the server does not have yet, b.jobs at a time, and returns them all in order.
-// shortcut: files go one after the other, so a folder of many small files is bound by round trips;
-// send several files at once if that turns out to be common.
-func (b *batch) sendParts(it *item, fileID string, sess session, i int, before int64) ([]part, error) {
+// sendParts sends the parts the server does not have yet, b.partJobs at a time, and returns them all in order.
+func (b *batch) sendParts(it *item, fileID string, sess session) ([]part, error) {
 	if sess.ChunkSize <= 0 {
 		return nil, fmt.Errorf("server sent an invalid part size %d", sess.ChunkSize)
 	}
@@ -697,42 +782,54 @@ func (b *batch) sendParts(it *item, fileID string, sess session, i int, before i
 		if b.detailed {
 			b.con.ok("%s already on the server", it.name)
 		}
+		b.fileDone(it.size)
 		return plan.parts(), nil
 	}
 	if len(todo) < plan.total && b.detailed {
 		b.con.info("Resuming: %d/%d parts already on the server", plan.total-len(todo), plan.total)
 	}
-	bar := b.partsBar(it, i, before, already)
-	if err := b.uploadParts(f, fileID, sess.Token, plan, todo, bar, already); err != nil {
-		bar.abort()
+	bar := b.partsBar(it, already)
+	if err := b.uploadParts(it, f, fileID, sess.Token, plan, todo, bar); err != nil {
+		if b.shared == nil {
+			bar.abort()
+		}
 		return nil, err
 	}
-	bar.finish("Sent " + it.name)
-	b.sent += it.size - already
+	switch {
+	case b.shared == nil:
+		bar.finish("Sent " + it.name)
+	case b.detailed:
+		b.con.ok("Sent %s %s", it.name, b.con.dim(formatBytes(it.size)))
+	}
+	b.sent.Add(it.size - already)
+	b.fileDone(0)
 	return plan.parts(), nil
 }
 
-// uploadParts sends the parts in todo, b.jobs at a time, and stores their ETags in the plan.
-func (b *batch) uploadParts(f *os.File, fileID, token string, plan *partPlan, todo []int, bar *bar, already int64) error {
+// uploadParts sends the parts in todo, b.partJobs at a time, and stores their ETags in the plan.
+func (b *batch) uploadParts(it *item, f *os.File, fileID, token string, plan *partPlan, todo []int, bar *bar) error {
 	var (
-		moved atomic.Int64 // bytes on the server or on their way, for the bar
-		done  atomic.Int32 // parts finished, for the plain output
-		tok   = &uploadToken{value: token}
+		done atomic.Int32 // parts finished, for the plain output
+		tok  = &uploadToken{value: token}
 	)
-	moved.Store(already)
-	return forEachParallel(b.jobs, todo, func(n int) error {
-		var counted int64 // this part's bytes already in moved; a retry reads from 0 again and takes them back
+	return forEachParallel(b.partJobs, todo, func(n int) error {
+		var counted int64 // this part's bytes already on the bar; a retry reads from 0 again and takes them back
 		body := io.NewSectionReader(f, int64(n-1)*plan.chunk, plan.partSize(n))
 		etag, err := b.sendPartRenewing(tok, fileID, n, body, func(read int64) {
-			bar.set(moved.Add(read - counted))
+			bar.add(read - counted)
 			counted = read
 		})
 		if err != nil {
 			return fmt.Errorf("part %d/%d: %w", n, plan.total, err)
 		}
 		plan.etags[n] = etag // each worker writes its own index
-		bar.set(moved.Add(plan.partSize(n) - counted))
-		bar.plain(int(done.Add(1))+plan.total-len(todo), plan.total)
+		bar.add(plan.partSize(n) - counted)
+		sent := int(done.Add(1)) + plan.total - len(todo)
+		if b.shared == nil {
+			bar.plain(sent, plan.total)
+		} else if plan.total > 1 || b.detailed { // one-part files stay silent without --verbose
+			b.con.plainf("  %s part %d/%d", it.name, sent, plan.total)
+		}
 		return nil
 	})
 }
@@ -773,15 +870,14 @@ func forEachParallel[T any](jobs int, items []T, fn func(T) error) error {
 	return firstErr
 }
 
-// partsBar is the progress bar of one file; inside a batch it also shows the whole batch.
-func (b *batch) partsBar(it *item, i int, before, sent int64) *bar {
+// partsBar is the progress bar a file reports to: its own, or the batch's when there are several files.
+func (b *batch) partsBar(it *item, already int64) *bar {
 	b.endSpin()
-	if len(b.items) == 1 {
-		return b.con.bar("send", it.size, sent)
+	if b.shared != nil {
+		b.shared.skipBytes(already)
+		return b.shared
 	}
-	bar := b.con.bar(fmt.Sprintf("[%d/%d] %s", i+1, len(b.items), it.name), it.size, sent).inBatch(b.total, before, b.sent, b.startedAt)
-	bar.quiet = !b.detailed
-	return bar
+	return b.con.bar("send", it.size, already)
 }
 
 // uploadToken is the upload token the parts of one file share; a renewal replaces it for all of them.
