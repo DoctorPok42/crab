@@ -13,22 +13,26 @@ fail() {
   exit 1
 }
 
-# fetch URL FILE, with curl or, on Alpine and BusyBox, wget.
+# fetch URL FILE, with curl or, on Alpine and BusyBox, wget. Release assets redirect to GitHub's CDN:
+# curl follows that only over HTTPS. shortcut: BusyBox wget has no option to restrict redirects or protocols;
+# the URLs are fixed https ones, and the archive is checked against checksums.txt anyway.
 fetch() {
+  local src=$1 dest=$2
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL -o "$2" "$1"
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$dest" "$src"
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -O "$2" "$1"
+    wget -q -O "$dest" "$src"
   else
     fail "needs curl or wget"
   fi
 }
 
 sha256() {
+  local file=$1
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | cut -d' ' -f1
+    sha256sum "$file" | cut -d' ' -f1
   else
-    shasum -a 256 "$1" | cut -d' ' -f1 # macOS
+    shasum -a 256 "$file" | cut -d' ' -f1 # macOS
   fi
 }
 
@@ -46,9 +50,10 @@ main() {
 
   version=${CRAB_VERSION:-}
   if [ -z "$version" ]; then
-    # /releases/latest redirects to /releases/tag/vX.Y.Z: no API call, so no rate limit.
+    # /releases/latest redirects to /releases/tag/vX.Y.Z: no API call, so no rate limit. curl is told not to
+    # follow the redirect (it only reports where it leads); wget (BusyBox, which has no such option) follows it.
     if command -v curl >/dev/null 2>&1; then
-      url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest")
+      url=$(curl -fsSI --proto '=https' --tlsv1.2 -o /dev/null -w '%{redirect_url}' "https://github.com/$repo/releases/latest")
     else
       url=$(wget -S --spider "https://github.com/$repo/releases/latest" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1)
     fi
