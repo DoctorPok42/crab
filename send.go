@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime"
 	"net/http"
 	"net/url"
@@ -19,12 +20,14 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const headerContentType = "Content-Type"
 
-const sendUsage = "usage: crab send FILE... [--expire 7d] [--max 3] [--password] [--email ADDR [--message TEXT]] [-v]"
+const sendUsage = "usage: crab send FILE|FOLDER... [--expire 7d] [--max 3] [--password] [--email ADDR [--message TEXT]] [--jobs 4] [-v]"
 
 // send uploads one or more files under a single link, following CrabS3/doc/api-cli.md.
 func send(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -43,15 +46,17 @@ func send(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	c := newClient(base, token)
 	con := newConsole(stderr)
 
-	items, err := openItems(o.paths)
+	items, ignored, err := openItems(o.paths)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		for _, it := range items {
-			it.f.Close()
+	if ignored > 0 {
+		word := "entries"
+		if ignored == 1 {
+			word = "entry"
 		}
-	}()
+		con.info("%s", con.dim(fmt.Sprintf("%d %s left out (hidden, empty, unreadable or special)", ignored, word)))
+	}
 
 	meta := o.meta()
 	if o.password {
@@ -65,7 +70,7 @@ func send(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	b := &batch{c: c, con: con, meta: meta, items: items, total: total, detailed: o.verbose || len(items) == 1}
+	b := &batch{c: c, con: con, meta: meta, items: items, total: total, jobs: o.jobs, detailed: o.verbose || len(items) == 1}
 	folderID, err := b.run()
 	if err != nil {
 		return err
@@ -89,6 +94,7 @@ type sendOptions struct {
 	password       bool
 	email, message string
 	verbose        bool
+	jobs           int // parts of one file sent at the same time
 }
 
 func parseSendArgs(args []string, stderr io.Writer) (sendOptions, error) {
@@ -102,6 +108,7 @@ func parseSendArgs(args []string, stderr io.Writer) (sendOptions, error) {
 	fs.StringVar(&o.message, "message", "", "message added to the email (needs --email)")
 	fs.BoolVar(&o.verbose, "verbose", false, "one line per file")
 	fs.BoolVar(&o.verbose, "v", false, "short for --verbose")
+	fs.IntVar(&o.jobs, "jobs", 4, "parts, then file completions, sent at the same time, 1 to 16")
 
 	var err error
 	if o.paths, err = parsePositionals(fs, args); err != nil {
@@ -116,6 +123,8 @@ func parseSendArgs(args []string, stderr io.Writer) (sendOptions, error) {
 	switch {
 	case o.maxDl < 0:
 		return o, errors.New("--max must be positive")
+	case o.jobs < 1 || o.jobs > 16:
+		return o, errors.New("--jobs must be between 1 and 16")
 	case o.email != "" && !strings.Contains(o.email, "@"):
 		return o, fmt.Errorf("invalid --email %q", o.email)
 	case o.message != "" && o.email == "":
@@ -154,8 +163,7 @@ func hashItems(con *console, items []*item) (int64, error) {
 	hb := con.bar("hash", total, 0)
 	var hashed int64
 	for _, it := range items {
-		var err error
-		if it.hash, err = contentHash(&countingReader{r: it.f, onRead: func(n int64) { hb.set(hashed + n) }}); err != nil {
+		if err := it.hashFile(func(n int64) { hb.set(hashed + n) }); err != nil {
 			hb.abort()
 			return 0, fmt.Errorf("%s: %w", it.name, err)
 		}
@@ -165,48 +173,134 @@ func hashItems(con *console, items []*item) (int64, error) {
 	return total, nil
 }
 
-// item is one file of the batch.
+// item is one file of the batch. It is opened only while read, so a folder of thousands of files
+// does not run out of file descriptors.
 type item struct {
-	name string
-	f    *os.File
+	name string // shown on the link; "folder/sub/file" for a file found in a folder
+	path string
 	size int64
 	hash string
 }
 
-// openItems refuses folders, empty files and two files with the same name: the link only shows names.
-func openItems(paths []string) ([]*item, error) {
-	var items []*item
-	names := map[string]bool{}
-	fail := func(err error) ([]*item, error) {
-		for _, it := range items {
-			it.f.Close()
-		}
-		return nil, err
+func (it *item) hashFile(onRead func(int64)) error {
+	f, err := os.Open(it.path)
+	if err != nil {
+		return err
 	}
-	for _, p := range paths {
-		name := filepath.Base(p)
+	defer f.Close()
+	it.hash, err = contentHash(&countingReader{r: f, onRead: onRead})
+	return err
+}
+
+// openItems lists the files to send: each FILE, and every file under each FOLDER, named by its path
+// from that folder so the download ZIP rebuilds the tree. It refuses empty FILEs and two files with
+// the same name. In folders it leaves out hidden, empty and special files, and returns how many.
+// maxNameLen caps a name once escaped: it travels in the X-Filename header, and proxies refuse a header
+// line near 4 to 8 KB. CrabS3 itself sets no limit on a name. A variable so a test can lower it: the
+// file system refuses paths this long.
+var maxNameLen = 4000
+
+func openItems(paths []string) (items []*item, ignored int, err error) {
+	names := map[string]bool{}
+	add := func(name, path string, size int64) error {
+		if len(url.PathEscape(name)) > maxNameLen {
+			return fmt.Errorf("%s: the path is too long to send as a name (over %d characters once escaped)", name, maxNameLen)
+		}
 		if names[name] {
-			return fail(fmt.Errorf("two files are named %s: the link would show both under the same name", name))
+			return fmt.Errorf("two files are named %s: the link would show both under the same name", name)
 		}
 		names[name] = true
-		f, err := os.Open(p)
-		if err != nil {
-			return fail(err)
-		}
-		info, err := f.Stat()
-		if err == nil && info.IsDir() {
-			err = errors.New(p + " is a folder: send its files (crab send " + p + "/*) or an archive")
-		}
-		if err == nil && info.Size() == 0 {
-			err = errors.New(p + " is empty: there is nothing to send")
-		}
-		if err != nil {
-			f.Close()
-			return fail(err)
-		}
-		items = append(items, &item{name: name, f: f, size: info.Size()})
+		items = append(items, &item{name: name, path: path, size: size})
+		return nil
 	}
-	return items, nil
+	for _, p := range paths {
+		skipped, err := addPath(p, add)
+		if err != nil {
+			return nil, 0, err
+		}
+		ignored += skipped
+	}
+	return items, ignored, nil
+}
+
+// addPath adds a file, or the files of a folder, and returns how many folder entries were left out.
+func addPath(p string, add func(name, path string, size int64) error) (skipped int, err error) {
+	info, err := os.Stat(p)
+	if err != nil {
+		return 0, err
+	}
+	if !info.IsDir() {
+		if info.Size() == 0 {
+			return 0, errors.New(p + " is empty: there is nothing to send")
+		}
+		return 0, add(filepath.Base(p), p, info.Size())
+	}
+	added, skipped, err := walkFolder(p, add)
+	if err == nil && added == 0 {
+		err = errors.New(p + " has no file to send")
+	}
+	return skipped, err
+}
+
+// walkFolder adds the regular, non-empty, non-hidden files under dir, in a stable order (the resume
+// state depends on it). Symlinks are left out: they could loop or point outside the folder.
+func walkFolder(dir string, add func(name, path string, size int64) error) (added, skipped int, err error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return 0, 0, err
+	}
+	root := filepath.Base(abs)                             // the name the person typed, even when it is a symlink
+	if abs, err = filepath.EvalSymlinks(abs); err != nil { // WalkDir does not follow a symlinked root
+		return 0, 0, err
+	}
+	err = filepath.WalkDir(abs, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if path == abs {
+				return err
+			}
+			skipped++ // a folder we cannot read: left out, like a file we cannot read
+			return nil
+		}
+		if path != abs && strings.HasPrefix(d.Name(), ".") { // .git, .DS_Store…
+			skipped++
+			return skipHidden(d)
+		}
+		if d.IsDir() {
+			return nil
+		}
+		size, ok := sendable(path, d)
+		if !ok {
+			skipped++
+			return nil
+		}
+		rel, _ := filepath.Rel(abs, path)
+		added++
+		return add(root+"/"+filepath.ToSlash(rel), path, size)
+	})
+	return added, skipped, err
+}
+
+// skipHidden skips a hidden folder whole, and just passes over a hidden file.
+func skipHidden(d fs.DirEntry) error {
+	if d.IsDir() {
+		return filepath.SkipDir
+	}
+	return nil
+}
+
+// sendable reports the size of a regular, non-empty, readable file; anything else (symlink, socket,
+// empty, no permission, gone since the listing) is left out, so one bad file does not stop a whole folder.
+func sendable(path string, d fs.DirEntry) (size int64, ok bool) {
+	info, err := d.Info()
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return 0, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	f.Close()
+	return info.Size(), true
 }
 
 // askPassword reads CRAB_PASSWORD, or asks twice on a terminal so a typo does not lock the link.
@@ -279,12 +373,22 @@ type batch struct {
 	items []*item
 	key   string
 	st    state
-	total int64 // bytes of every file, for the batch progress
+	total int64      // bytes of every file, for the batch progress
+	jobs  int        // parts of one file, then file completions, sent at the same time
+	mu    sync.Mutex // guards st while completions run in parallel
 	// detailed prints a line per file (one file, or --verbose); otherwise one bar and one summary for the batch.
 	detailed  bool
 	sent      int64     // bytes actually sent by this run
 	startedAt time.Time // when this run started sending
 	skipped   int       // files already sent or already on the instance
+	stopSpin  func()    // ends the resume spinner, if one runs
+}
+
+// endSpin ends the resume spinner before anything else takes the line.
+func (b *batch) endSpin() {
+	if b.stopSpin != nil {
+		b.stopSpin()
+	}
 }
 
 // state is what a rerun needs to resume, saved in the user cache dir. Files follow the command's order.
@@ -329,7 +433,9 @@ func (b *batch) run() (folderID string, err error) {
 		st = state{URL: b.c.url, FolderID: newUUID(), Files: make([]fileState, len(b.items))}
 	}
 	if resumed && !b.detailed {
-		b.con.info("Resuming the previous upload")
+		// Checking the files a previous run sent takes a round trip each, with nothing else on screen.
+		b.stopSpin = b.con.spin(func() string { return "Resuming the previous upload" })
+		defer b.endSpin()
 	}
 	b.st = st
 
@@ -358,11 +464,31 @@ func (b *batch) run() (folderID string, err error) {
 
 // completeAll makes the batch show up on the instance, only now that every byte is sent:
 // a Ctrl-C before leaves nothing visible, and a rerun resumes.
+// Each complete is a round trip, so a batch of many files shows a counter meanwhile.
 func (b *batch) completeAll(toComplete []*pending) error {
-	for _, p := range toComplete {
+	b.endSpin()
+	var done atomic.Int32
+	if n := len(toComplete); n > 1 {
+		defer b.con.spin(func() string {
+			switch k := int(done.Load()); k {
+			case 0:
+				return fmt.Sprintf("Finishing %d files on the instance", n)
+			case n:
+				return fmt.Sprintf("Finished %d files on the instance", n)
+			default:
+				return fmt.Sprintf("Finishing on the instance %d/%d", k, n)
+			}
+		})()
+	}
+	err := forEachParallel(b.jobs, toComplete, func(p *pending) error {
 		if err := b.complete(p); err != nil {
 			return b.named(b.items[p.i], err)
 		}
+		done.Add(1)
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	return b.c.postJSON("/api/upload/multipart/finish", map[string]any{"folderId": b.st.FolderID}, nil)
 }
@@ -466,6 +592,8 @@ func (b *batch) complete(p *pending) error {
 	}, nil); err != nil {
 		return err
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	fst.Done = true
 	b.save()
 	return nil
@@ -510,50 +638,144 @@ func (b *batch) start(it *item) (session, error) {
 	return sess, b.c.do(req, &sess)
 }
 
-// shortcut: parts go one at a time. Upgrade to parallel parts if large files over fast links are common.
+// partPlan is the parts of one file, and which of them the server already has.
+type partPlan struct {
+	size, chunk int64
+	total       int
+	etags       []string // index = part number; empty = not on the server yet
+}
+
+func newPartPlan(it *item, sess session) *partPlan {
+	p := &partPlan{size: it.size, chunk: sess.ChunkSize, total: int((it.size + sess.ChunkSize - 1) / sess.ChunkSize)}
+	p.etags = make([]string, p.total+1)
+	for _, up := range sess.UploadedParts { // the parts a previous run sent
+		if up.PartNumber >= 1 && up.PartNumber <= p.total {
+			p.etags[up.PartNumber] = up.ETag
+		}
+	}
+	return p
+}
+
+func (p *partPlan) partSize(n int) int64 { return min(p.chunk, p.size-int64(n-1)*p.chunk) }
+
+// missing lists the part numbers to send, and sent is the bytes the server already has.
+func (p *partPlan) missing() (todo []int, sent int64) {
+	for n := 1; n <= p.total; n++ {
+		if p.etags[n] == "" {
+			todo = append(todo, n)
+		} else {
+			sent += p.partSize(n)
+		}
+	}
+	return todo, sent
+}
+
+func (p *partPlan) parts() []part {
+	parts := make([]part, 0, p.total)
+	for n := 1; n <= p.total; n++ {
+		parts = append(parts, part{PartNumber: n, ETag: p.etags[n]})
+	}
+	return parts
+}
+
+// sendParts sends the parts the server does not have yet, b.jobs at a time, and returns them all in order.
+// shortcut: files go one after the other, so a folder of many small files is bound by round trips;
+// send several files at once if that turns out to be common.
 func (b *batch) sendParts(it *item, fileID string, sess session, i int, before int64) ([]part, error) {
 	if sess.ChunkSize <= 0 {
 		return nil, fmt.Errorf("server sent an invalid part size %d", sess.ChunkSize)
 	}
-	onServer := map[int]string{} // part number → ETag of the parts a previous run sent
-	for _, p := range sess.UploadedParts {
-		onServer[p.PartNumber] = p.ETag
+	f, err := os.Open(it.path)
+	if err != nil {
+		return nil, err
 	}
-	total := int((it.size + sess.ChunkSize - 1) / sess.ChunkSize)
-	partSize := func(n int) int64 { return min(sess.ChunkSize, it.size-int64(n-1)*sess.ChunkSize) }
-	var sent int64
-	for n := range onServer {
-		sent += partSize(n)
-	}
-	if len(onServer) > 0 && b.detailed {
-		b.con.info("Resuming: %d/%d parts already on the server", len(onServer), total)
-	}
-	already := sent
-	bar := b.partsBar(it, i, before, sent)
+	defer f.Close()
 
-	parts := make([]part, 0, total)
-	for n := 1; n <= total; n++ {
-		etag, ok := onServer[n]
-		if !ok {
-			body := io.NewSectionReader(it.f, int64(n-1)*sess.ChunkSize, partSize(n))
-			var err error
-			if etag, err = b.sendPartRenewing(&sess, fileID, n, body, func(read int64) { bar.set(sent + read) }); err != nil {
-				bar.abort()
-				return nil, fmt.Errorf("part %d/%d: %w", n, total, err)
-			}
-			sent += partSize(n)
-			bar.set(sent)
-			bar.plain(n, total)
+	plan := newPartPlan(it, sess)
+	todo, already := plan.missing()
+	if len(todo) == 0 { // a previous run sent every byte: nothing to show but one line
+		if b.detailed {
+			b.con.ok("%s already on the server", it.name)
 		}
-		parts = append(parts, part{PartNumber: n, ETag: etag})
+		return plan.parts(), nil
+	}
+	if len(todo) < plan.total && b.detailed {
+		b.con.info("Resuming: %d/%d parts already on the server", plan.total-len(todo), plan.total)
+	}
+	bar := b.partsBar(it, i, before, already)
+	if err := b.uploadParts(f, fileID, sess.Token, plan, todo, bar, already); err != nil {
+		bar.abort()
+		return nil, err
 	}
 	bar.finish("Sent " + it.name)
 	b.sent += it.size - already
-	return parts, nil
+	return plan.parts(), nil
+}
+
+// uploadParts sends the parts in todo, b.jobs at a time, and stores their ETags in the plan.
+func (b *batch) uploadParts(f *os.File, fileID, token string, plan *partPlan, todo []int, bar *bar, already int64) error {
+	var (
+		moved atomic.Int64 // bytes on the server or on their way, for the bar
+		done  atomic.Int32 // parts finished, for the plain output
+		tok   = &uploadToken{value: token}
+	)
+	moved.Store(already)
+	return forEachParallel(b.jobs, todo, func(n int) error {
+		var counted int64 // this part's bytes already in moved; a retry reads from 0 again and takes them back
+		body := io.NewSectionReader(f, int64(n-1)*plan.chunk, plan.partSize(n))
+		etag, err := b.sendPartRenewing(tok, fileID, n, body, func(read int64) {
+			bar.set(moved.Add(read - counted))
+			counted = read
+		})
+		if err != nil {
+			return fmt.Errorf("part %d/%d: %w", n, plan.total, err)
+		}
+		plan.etags[n] = etag // each worker writes its own index
+		bar.set(moved.Add(plan.partSize(n) - counted))
+		bar.plain(int(done.Add(1))+plan.total-len(todo), plan.total)
+		return nil
+	})
+}
+
+// forEachParallel runs fn on every item with up to jobs goroutines. The first error stops new items
+// from starting and is the one returned; the items already running finish.
+func forEachParallel[T any](jobs int, items []T, fn func(T) error) error {
+	var (
+		wg       sync.WaitGroup
+		failed   atomic.Bool
+		errOnce  sync.Once
+		firstErr error
+		queue    = make(chan T)
+	)
+	for range min(jobs, len(items)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for item := range queue {
+				if failed.Load() {
+					continue
+				}
+				if err := fn(item); err != nil {
+					errOnce.Do(func() { firstErr = err })
+					failed.Store(true)
+				}
+			}
+		}()
+	}
+	for _, item := range items {
+		if failed.Load() {
+			break
+		}
+		queue <- item
+	}
+	close(queue)
+	wg.Wait()
+	return firstErr
 }
 
 // partsBar is the progress bar of one file; inside a batch it also shows the whole batch.
 func (b *batch) partsBar(it *item, i int, before, sent int64) *bar {
+	b.endSpin()
 	if len(b.items) == 1 {
 		return b.con.bar("send", it.size, sent)
 	}
@@ -562,20 +784,43 @@ func (b *batch) partsBar(it *item, i int, before, sent int64) *bar {
 	return bar
 }
 
+// uploadToken is the upload token the parts of one file share; a renewal replaces it for all of them.
+type uploadToken struct {
+	mu        sync.Mutex
+	value     string
+	renewedAt time.Time
+}
+
 // sendPartRenewing sends one part; the upload token lasts 6 h, so on a 401 it gets a new one and retries once.
-func (b *batch) sendPartRenewing(sess *session, fileID string, n int, body *io.SectionReader, onRead func(int64)) (string, error) {
-	etag, err := b.sendPart(sess.Token, n, body, onRead)
+// Parts sent at the same time all see the 401: the first renews, the others retry with its token.
+func (b *batch) sendPartRenewing(tok *uploadToken, fileID string, n int, body *io.SectionReader, onRead func(int64)) (string, error) {
+	tok.mu.Lock()
+	used := tok.value
+	tok.mu.Unlock()
+	etag, err := b.sendPart(used, n, body, onRead)
 	var se *statusError
 	if !errors.As(err, &se) || se.status != http.StatusUnauthorized {
 		return etag, err
 	}
-	fresh, err := b.fetchSession(fileID)
-	if err != nil {
-		return "", err
+
+	tok.mu.Lock()
+	if tok.value == used {
+		// A token renewed a moment ago and refused already will not be helped by another one.
+		if time.Since(tok.renewedAt) < time.Minute {
+			tok.mu.Unlock()
+			return "", err
+		}
+		fresh, ferr := b.fetchSession(fileID)
+		if ferr != nil {
+			tok.mu.Unlock()
+			return "", ferr
+		}
+		tok.value, tok.renewedAt = fresh.Token, time.Now()
 	}
-	sess.Token = fresh.Token
+	current := tok.value
+	tok.mu.Unlock()
 	body.Seek(0, io.SeekStart)
-	return b.sendPart(sess.Token, n, body, onRead)
+	return b.sendPart(current, n, body, onRead)
 }
 
 // sendPart retries network errors and 5xx a few times; a 4xx will not get better.
@@ -674,12 +919,18 @@ func saveState(key string, st state) error {
 		return err
 	}
 	data, _ := json.Marshal(st)
-	return os.WriteFile(path, data, 0o600)
+	// Written aside then renamed: a Ctrl-C in the middle leaves the old state, not a cut file
+	// that would make the next run start over.
+	if err := os.WriteFile(path+".tmp", data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
 }
 
 func removeState(key string) {
 	if path, err := statePath(key); err == nil {
 		os.Remove(path)
+		os.Remove(path + ".tmp") // left by a run killed while saving
 	}
 }
 

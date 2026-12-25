@@ -48,7 +48,7 @@ func TestPlainConsoleWritesLinesOnly(t *testing.T) {
 }
 
 func TestTerminalBarLine(t *testing.T) {
-	c := &console{w: &bytes.Buffer{}, tty: true}
+	c := &console{w: &bytes.Buffer{}, tty: true, fd: -1}
 	b := c.bar("send", 200, 50) // 50 bytes resumed
 	b.done = 100
 	line := b.line()
@@ -69,7 +69,7 @@ func TestSummary(t *testing.T) {
 }
 
 func TestBatchBarShowsRankAndTotal(t *testing.T) {
-	c := &console{w: &bytes.Buffer{}, tty: true}
+	c := &console{w: &bytes.Buffer{}, tty: true, fd: -1}
 	b := c.bar("[2/3] b.bin", 200, 0).inBatch(500, 100, 100, time.Now()) // a.txt (100 B) done, c.pdf (200 B) to come
 	b.done = 50
 	line := b.line()
@@ -93,7 +93,7 @@ func TestBatchBarPlainLinesNameTheFile(t *testing.T) {
 // Between two files the bar must stay on screen: it is only erased when a message replaces it.
 func TestQuietBarStaysUntilAMessageReplacesIt(t *testing.T) {
 	var out bytes.Buffer
-	c := &console{w: &out, tty: true}
+	c := &console{w: &out, tty: true, fd: -1}
 	b := c.bar("[1/2] a.txt", 10, 0).inBatch(20, 0, 0, time.Now())
 	b.quiet = true
 	b.set(5)
@@ -105,5 +105,43 @@ func TestQuietBarStaysUntilAMessageReplacesIt(t *testing.T) {
 	c.ok("Sent 2 files")
 	if s := out.String(); !strings.HasSuffix(s, "100%  10 B / 10 B  · total 10 B / 20 B  0 B/s · … left\r\x1b[K✓ Sent 2 files\n") {
 		t.Errorf("the message did not replace the bar: %q", s)
+	}
+}
+
+func TestFitCutsToVisibleWidth(t *testing.T) {
+	cases := []struct {
+		in   string
+		n    int
+		want string
+	}{
+		{"hello", 10, "hello"},
+		{"hello", 3, "hel"},
+		{"\x1b[36m██\x1b[0m░░ 50%", 3, "\x1b[36m██\x1b[0m░\x1b[0m"},
+		{"ab\x1b[2mcd\x1b[0m", 4, "ab\x1b[2mcd\x1b[0m"},
+	}
+	for _, c := range cases {
+		if got := fit(c.in, c.n); got != c.want {
+			t.Errorf("fit(%q, %d) = %q, want %q", c.in, c.n, got, c.want)
+		}
+	}
+}
+
+func TestSpinAnimatesThenLeavesAnInfoLine(t *testing.T) {
+	var out bytes.Buffer
+	c := &console{w: &out, tty: true, fd: -1}
+	stop := c.spin(func() string { return "Resuming the previous upload" })
+	time.Sleep(200 * time.Millisecond)
+	stop()
+	stop() // twice is fine
+	got := out.String()
+	if strings.Count(got, "Resuming the previous upload") < 3 || !strings.HasSuffix(got, "› Resuming the previous upload\n") {
+		t.Errorf("output = %q", got)
+	}
+
+	out.Reset()
+	plain := &console{w: &out, fd: -1}
+	plain.spin(func() string { return "Resuming the previous upload" })()
+	if out.String() != "› Resuming the previous upload\n" {
+		t.Errorf("plain output = %q", out.String())
 	}
 }

@@ -208,8 +208,10 @@ func writeAll(w io.Writer, b []byte) error { _, err := w.Write(b); return err }
 // The core promise of crab send: a cut in the middle does not lose the upload, and the file
 // that comes out of the link is the file that went in.
 func TestSendSurvivesANetworkCutAndResumes(t *testing.T) {
-	path, data := randomFile(t, "big.bin", 40_000_000) // CrabS3 cuts 40 MB into 3 parts of 15 MB
-	proxy := newCutProxy(t, 20_000_000)                // part 1 gets through, part 2 is cut
+	// CrabS3 cuts 100 MB into 7 parts of 15 MB, and crab sends 4 at a time: the first 4 (60 MB)
+	// get through, the next ones are cut.
+	path, data := randomFile(t, "big.bin", 100_000_000)
+	proxy := newCutProxy(t, 70_000_000)
 	r := run{home: t.TempDir(), url: proxy.url()}
 
 	_, stderr, err := r.crab(t, "send", path, "--expire", "1d")
@@ -249,6 +251,30 @@ func TestSendBatchWithPassword(t *testing.T) {
 	}
 	if status, got := download(t, folder, "a.txt", "correct horse battery"); status != http.StatusOK || !bytes.Equal(got, dataA) {
 		t.Errorf("download with the password: HTTP %d, same content: %v", status, bytes.Equal(got, dataA))
+	}
+}
+
+func TestSendFolderKeepsItsTree(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "proj")
+	files := map[string][]byte{"a.txt": []byte("alpha"), "sub/b.bin": make([]byte, 3000)}
+	rand.Read(files["sub/b.bin"])
+	for rel, data := range files {
+		path := filepath.Join(dir, filepath.FromSlash(rel))
+		os.MkdirAll(filepath.Dir(path), 0o700)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := run{home: t.TempDir(), url: baseURL}
+
+	link, stderr, err := r.crab(t, "send", dir, "--expire", "1d")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, stderr)
+	}
+	for rel, data := range files {
+		if status, got := download(t, lastSegment(link), "proj/"+rel, ""); status != http.StatusOK || !bytes.Equal(got, data) {
+			t.Errorf("proj/%s: HTTP %d, same content: %v", rel, status, bytes.Equal(got, data))
+		}
 	}
 }
 

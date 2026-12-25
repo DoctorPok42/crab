@@ -32,6 +32,7 @@ Plain `http://` is refused except on `localhost`, so the token never travels in 
 ```sh
 crab send report.zip --expire 7d --max 3
 crab send photos/*.jpg notes.pdf          # several files, one link
+crab send site/                           # a whole folder, tree kept
 crab send contract.pdf --password --email bob@example.com --message "Signed copy"
 ```
 
@@ -41,10 +42,11 @@ crab send contract.pdf --password --email bob@example.com --message "Signed copy
 - `--email` sends the link to someone; `--message` adds a note.
 - **Connection dropped, or Ctrl-C?** Nothing shows on the instance yet: files appear only once the whole batch is sent. Run the same command again: only the missing parts are sent, and the link stays the same. Never rerun it? The instance cleans up unfinished uploads by itself.
 - If the instance already has the same content, nothing is re-sent.
+- Large files go up 4 parts at a time, and a batch is finished 4 files at a time. `--jobs 1` sends one at a time on a slow or shared link, `--jobs 8` pushes a fast one harder (up to 16).
 
 In a terminal you get a live progress bar (speed, time left, and the whole batch when there are several files); in CI or a log file, plain lines. Several files end with a single summary line: add `-v` for one line per file. `NO_COLOR=1` turns colors off.
 
-Folders are refused: send their files (`crab send site/*`) or an archive. Two files with the same name are refused too, since the link only shows names.
+A folder sends every file under it, named by its path (`site/css/main.css`), so the download ZIP rebuilds the tree. Hidden files and folders (`.git`, `.DS_Store`), empty or unreadable files and symlinks inside it are left out, and crab says how many. The folder itself may be a symlink. A path over 4000 characters once escaped is refused (accents and non-Latin letters count 6 to 9 each). Two files with the same name are refused, since the link only shows names.
 
 ## Share a secret
 
