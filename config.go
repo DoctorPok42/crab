@@ -11,9 +11,11 @@ import (
 
 const keyringService = "crab"
 
-// The URL is not secret and lives in a file; the token lives in the OS keychain.
+// The URL is not secret and lives in a file; the token lives in the OS keychain. Where there is none
+// (a server, a container, an SSH session on Linux), the token goes in the file too, like gh does.
 type config struct {
-	URL string `json:"url"`
+	URL   string `json:"url"`
+	Token string `json:"token,omitempty"` // only when the keychain cannot hold it
 }
 
 func configPath() (string, error) {
@@ -24,19 +26,38 @@ func configPath() (string, error) {
 	return filepath.Join(dir, "crab", "config.json"), nil
 }
 
-func saveLogin(url, token string) error {
-	if err := keyring.Set(keyringService, url, token); err != nil {
-		return errors.New("cannot save the token in the keychain: " + err.Error() + " (in CI, use CRAB_URL and CRAB_TOKEN)")
+// saveLogin keeps the token in the keychain, or in the config file (readable only by its owner) when
+// insecure is set or there is no keychain. It returns the file path and why when the token went there.
+func saveLogin(url, token string, insecure bool) (plainPath, why string, err error) {
+	c := config{URL: url}
+	switch {
+	case insecure:
+		c.Token, why = token, "--insecure-storage"
+	default:
+		if kerr := keyring.Set(keyringService, url, token); kerr != nil {
+			c.Token, why = token, "no keychain: "+kerr.Error()
+		}
 	}
 	path, err := configPath()
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+		return "", "", err
 	}
-	data, _ := json.Marshal(config{URL: url})
-	return os.WriteFile(path, data, 0o600)
+	// WriteFile sets the mode only on a new file: tighten one restored or copied as 644 before the token
+	// goes in, so it is never readable by others, even for an instant.
+	if err := os.Chmod(path, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", "", err
+	}
+	data, _ := json.Marshal(c)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return "", "", err
+	}
+	if c.Token == "" {
+		return "", "", nil
+	}
+	return path, why, nil
 }
 
 // loadLogin returns the instance URL and token: CRAB_URL/CRAB_TOKEN first, then the saved login.
@@ -62,6 +83,9 @@ func loadLogin() (url, token string, err error) {
 	var c config
 	if err := json.Unmarshal(data, &c); err != nil || c.URL == "" {
 		return "", "", errors.New("broken config at " + path + ", run crab login again")
+	}
+	if c.Token != "" {
+		return c.URL, c.Token, nil
 	}
 	token, err = keyring.Get(keyringService, c.URL)
 	if err != nil {

@@ -13,7 +13,8 @@ var version = "dev" // set by GoReleaser
 const usage = `crab: send files and secrets to CrabS3
 
 Usage:
-  crab login [--url URL]   save your instance URL and access token
+  crab login [--url URL] [--insecure-storage]
+                           save your instance URL and access token (keychain, else config file)
   crab send FILE|FOLDER... [--expire 7d] [--max 3] [--password] [--email ADDR [--message TEXT]] [--jobs 4] [-v]
                            upload files and folders under one link, print and copy it; rerun to resume
   crab secret [FILE] [--expire 1d] [--views 1] [--password]

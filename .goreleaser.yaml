@@ -48,3 +48,19 @@ homebrew_casks:
           on_macos do
             run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ "{{staged_path}}" }}/crab"]
           end
+
+# Linux packages, attached to each release: sudo apt install ./crab_*.deb, dnf install, pacman -U, apk add.
+# The binary is static (no cgo), so they declare no dependency.
+nfpms:
+  - package_name: crab
+    vendor: DoctorPok42
+    maintainer: DoctorPok42
+    homepage: https://github.com/DoctorPok42/crab
+    description: Send files and secrets to CrabS3 from the terminal
+    license: Apache-2.0
+    formats: [deb, rpm, apk, archlinux]
+    contents:
+      - src: LICENSE
+        dst: /usr/share/licenses/crab/LICENSE
+      - src: NOTICE
+        dst: /usr/share/licenses/crab/NOTICE

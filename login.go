@@ -20,6 +20,7 @@ func login(args []string, stdin io.Reader, stdout io.Writer) error {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	fs.SetOutput(stdout)
 	rawURL := fs.String("url", "", "instance URL, e.g. https://crabs3.example.com")
+	insecure := fs.Bool("insecure-storage", false, "save the token in plain text in the config file, not the keychain")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -55,10 +56,14 @@ func login(args []string, stdin io.Reader, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := saveLogin(base, token); err != nil {
+	plainPath, why, err := saveLogin(base, token, *insecure)
+	if err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "Logged in to %s as %s\n", base, who.Email)
+	if plainPath != "" {
+		fmt.Fprintf(stdout, "! The token is stored in plain text in %s (readable only by you; %s).\n", plainPath, why)
+	}
 	return nil
 }
 
