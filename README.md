@@ -42,9 +42,9 @@ crab send contract.pdf --password --email bob@example.com --message "Signed copy
 - `--email` sends the link to someone; `--message` adds a note.
 - **Connection dropped, or Ctrl-C?** Nothing shows on the instance yet: files appear only once the whole batch is sent. Run the same command again: only the missing parts are sent, and the link stays the same. Never rerun it? The instance cleans up unfinished uploads by itself.
 - If the instance already has the same content, nothing is re-sent.
-- Large files go up 4 parts at a time, and a batch is finished 4 files at a time. `--jobs 1` sends one at a time on a slow or shared link, `--jobs 8` pushes a fast one harder (up to 16).
+- Up to 4 requests are in flight at once (`--jobs`): several small files together, or several parts of a big one. A batch is finished 4 files at a time too. `--jobs 1` sends one thing at a time on a slow or shared link, `--jobs 8` pushes a fast one harder (up to 16).
 
-In a terminal you get a live progress bar (speed, time left, and the whole batch when there are several files); in CI or a log file, plain lines. Several files end with a single summary line: add `-v` for one line per file. `NO_COLOR=1` turns colors off.
+In a terminal you get one live progress bar (speed, time left, files done out of the total); in CI or a log file, plain lines. Several files end with a single summary line: add `-v` for one line per file. `NO_COLOR=1` turns colors off.
 
 A folder sends every file under it, named by its path (`site/css/main.css`), so the download ZIP rebuilds the tree. Hidden files and folders (`.git`, `.DS_Store`), empty or unreadable files and symlinks inside it are left out, and crab says how many. The folder itself may be a symlink. A path over 4000 characters once escaped is refused (accents and non-Latin letters count 6 to 9 each). Two files with the same name are refused, since the link only shows names.
 

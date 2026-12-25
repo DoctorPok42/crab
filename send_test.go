@@ -26,12 +26,13 @@ type fakeCrabS3 struct {
 	minPassword   int             // security_file_password_min_length, 0 = not exposed
 	maxViews      int             // security_secret_max_views, 0 = not exposed
 	duplicate     bool            // dedupe-check answers duplicate: true
-	failPart      string          // "file-k:n" answers 500
+	failPart      string          // "name:n" answers 500 to part n of the file called name
 	failRoute     string          // route answering 500, e.g. "multipart/complete"
 	expired       map[string]bool // upload tokens the part route rejects with 401
 	slow          string          // route that answers too late, e.g. "multipart/finish"
 	partDelay     time.Duration   // each part takes this long, outside the lock, so parallel parts overlap
 	completeDelay time.Duration   // same for each complete
+	afterPart     func()          // called once a part is stored, to act on the file being sent
 	inFlight      atomic.Int32    // parts being received right now
 	maxInFlight   atomic.Int32    // the most parts received at once
 	files         int
@@ -179,11 +180,14 @@ func (f *fakeCrabS3) servePart(r *http.Request, reply func(any), fail func(int, 
 	}
 	id, n := fmt.Sprintf("file-%d", k), 0
 	fmt.Sscanf(r.Header.Get("X-Part-Number"), "%d", &n)
-	if f.failPart == fmt.Sprintf("%s:%d", id, n) {
+	if f.failPart == fmt.Sprintf("%s:%d", f.names[id], n) { // by name: files are sent in parallel, their ids follow no order
 		fail(http.StatusInternalServerError, "Internal Server Error")
 		return
 	}
 	f.parts[id][n], _ = io.ReadAll(r.Body)
+	if f.afterPart != nil {
+		f.afterPart()
+	}
 	reply(map[string]any{"etag": fmt.Sprintf(`"e%d"`, n)})
 }
 
@@ -194,6 +198,16 @@ func (f *fakeCrabS3) assembled(fileID string) string {
 		out = append(out, f.parts[fileID][n]...)
 	}
 	return string(out)
+}
+
+// idOf is the id the server gave to the file called name; ids follow no order when files go up in parallel.
+func (f *fakeCrabS3) idOf(name string) string {
+	for id, n := range f.names {
+		if n == name {
+			return id
+		}
+	}
+	return ""
 }
 
 func (f *fakeCrabS3) meta(fileID string) map[string]any {
@@ -295,8 +309,9 @@ func TestSendSeveralFilesUnderOneLink(t *testing.T) {
 		t.Fatalf("files = %d, finish calls = %d", f.files, len(f.finished))
 	}
 	folder := f.finished[0]
-	want := map[string]string{"file-1": "aaaaaa", "file-2": "bb", "file-3": "cccccccccc"}
-	for id, content := range want {
+	want := map[string]string{"a.txt": "aaaaaa", "b.txt": "bb", "c.bin": "cccccccccc"}
+	for name, content := range want {
+		id := f.idOf(name)
 		if f.folders[id] != folder || f.assembled(id) != content || f.meta(id)["maxDownloads"] != "2" {
 			t.Errorf("%s: folder %q, content %q, meta %v", id, f.folders[id], f.assembled(id), f.meta(id))
 		}
@@ -311,11 +326,11 @@ func TestSendBatchResumesWhereItStopped(t *testing.T) {
 	f, srv := newFake(t, 4)
 	a, b := writeFile(t, "a.txt", "aaaa"), writeFile(t, "b.bin", "0123456789AB") // b: 3 parts
 
-	f.failPart = "file-2:3"
+	f.failPart = "b.bin:3"
 	if _, err := sendCmd(a, b); err == nil || !strings.Contains(err.Error(), "b.bin: part 3/3") || !strings.Contains(err.Error(), "run the same command again") {
 		t.Fatalf("err = %v", err)
 	}
-	folder := f.folders["file-1"]
+	folder := f.folders[f.idOf("a.txt")]
 	// Nothing was completed, so nothing of the batch shows on the instance (Ctrl-C at 16/17 leaves no 16 files).
 	if f.count("multipart/complete") != 0 || len(f.finished) != 0 {
 		t.Fatalf("the interrupted batch completed files: %v", f.calls)
@@ -331,11 +346,11 @@ func TestSendBatchResumesWhereItStopped(t *testing.T) {
 	if f.count("multipart/start") != 0 || f.count("multipart/resume") != 2 || f.count("multipart/part") != 1 || f.count("multipart/complete") != 2 {
 		t.Errorf("second run calls = %v", f.calls)
 	}
-	if f.assembled("file-1") != "aaaa" {
-		t.Errorf("a.txt content %q", f.assembled("file-1"))
+	if f.assembled(f.idOf("a.txt")) != "aaaa" {
+		t.Errorf("a.txt content %q", f.assembled(f.idOf("a.txt")))
 	}
-	if f.assembled("file-2") != "0123456789AB" || len(f.finished) != 1 || f.finished[0] != folder {
-		t.Errorf("content %q, finish %v, want folder %q", f.assembled("file-2"), f.finished, folder)
+	if f.assembled(f.idOf("b.bin")) != "0123456789AB" || len(f.finished) != 1 || f.finished[0] != folder {
+		t.Errorf("content %q, finish %v, want folder %q", f.assembled(f.idOf("b.bin")), f.finished, folder)
 	}
 	if out != srv.URL+"/file/"+folder+"\n" {
 		t.Errorf("the link changed on resume: %q", out)
@@ -524,7 +539,7 @@ func TestSendBatchOutputIsShortUnlessVerbose(t *testing.T) {
 		t.Errorf("default batch output:\n%s", quiet)
 	}
 	// a.txt has 2 parts: its progress still shows in plain mode; 1-part files stay silent.
-	if !strings.Contains(quiet, "[1/3] a.txt part 2/2") || strings.Contains(quiet, "b.txt part") {
+	if !strings.Contains(quiet, "a.txt part 2/2") || strings.Contains(quiet, "b.txt part") {
 		t.Errorf("plain progress lines:\n%s", quiet)
 	}
 
@@ -532,13 +547,10 @@ func TestSendBatchOutputIsShortUnlessVerbose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Sent a.txt", "Sent b.txt", "Sent c.txt", "[2/3] b.txt part 1/1"} {
+	for _, want := range []string{"Sent a.txt", "Sent b.txt", "Sent c.txt", "b.txt part 1/1", "✓ Sent 3 files"} {
 		if !strings.Contains(verbose, want) {
 			t.Errorf("verbose output misses %q:\n%s", want, verbose)
 		}
-	}
-	if strings.Contains(verbose, "Sent 3 files") {
-		t.Errorf("verbose output has the batch summary too:\n%s", verbose)
 	}
 }
 
@@ -692,7 +704,7 @@ func TestSendResumeOutputNamesFilesAlreadySentAndTheFinish(t *testing.T) {
 	setup(t)
 	f, _ := newFake(t, 4)
 	a, b := writeFile(t, "a.txt", "aaaa"), writeFile(t, "b.bin", "0123456789AB")
-	f.failPart = "file-2:3"
+	f.failPart = "b.bin:3"
 	if _, err := sendCmd(a, b); err == nil {
 		t.Fatal("the cut went unnoticed")
 	}
@@ -818,4 +830,173 @@ func TestSaveStateReplacesTheFileWithoutLeavingATemporaryOne(t *testing.T) {
 	if n := cacheFiles(); n != 0 {
 		t.Errorf("removeState left %d files behind", n)
 	}
+}
+
+func TestSendSeveralFilesAtOnceWithinTheJobsBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		n               int
+		content         string // chunk size is 4: "0123" is one part, 24 bytes are six
+		args            []string
+		atLeast, atMost int32
+	}{
+		{"small files use every job", 8, "0123", nil, 2, 4},
+		{"--jobs 1 sends one request at a time", 8, "0123", []string{"--jobs", "1"}, 1, 1},
+		{"files share the budget with their parts", 3, strings.Repeat("0123", 6), nil, 2, 4},
+		{"two big files get two parts each", 2, strings.Repeat("0123", 8), nil, 2, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup(t)
+			f, _ := newFake(t, 4)
+			f.partDelay = 20 * time.Millisecond
+			names := sendNumbered(t, tc.n, tc.content, tc.args...)
+			for _, name := range names {
+				if got := f.assembled(f.idOf(name)); got != tc.content {
+					t.Errorf("%s: server got %q", name, got)
+				}
+			}
+			if m := f.maxInFlight.Load(); m < tc.atLeast || m > tc.atMost {
+				t.Errorf("%d parts at once, want %d to %d", m, tc.atLeast, tc.atMost)
+			}
+		})
+	}
+}
+
+// sendNumbered sends n files f0.txt, f1.txt… holding content, and returns their names.
+func sendNumbered(t *testing.T, n int, content string, args ...string) (names []string) {
+	var paths []string
+	for i := range n {
+		names = append(names, fmt.Sprintf("f%d.txt", i))
+		paths = append(paths, writeFile(t, names[i], content))
+	}
+	if _, err := sendCmd(append(paths, args...)...); err != nil {
+		t.Fatal(err)
+	}
+	return names
+}
+
+func TestSendSeveralFilesResumeAfterOneFails(t *testing.T) {
+	setup(t)
+	f, _ := newFake(t, 4)
+	var paths []string
+	for i := range 6 {
+		paths = append(paths, writeFile(t, fmt.Sprintf("f%d.txt", i), fmt.Sprintf("file no %d", i))) // 9 bytes: 3 parts
+	}
+	f.failPart = "f3.txt:2"
+	_, err := sendCmd(paths...)
+	if err == nil || !strings.Contains(err.Error(), "f3.txt: part 2/3") || !strings.Contains(err.Error(), "run the same command again") {
+		t.Fatalf("err = %v", err)
+	}
+	if f.count("multipart/complete") != 0 {
+		t.Errorf("the interrupted batch completed files: %v", f.calls)
+	}
+
+	f.failPart = ""
+	if _, err := sendCmd(paths...); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 6 {
+		name := fmt.Sprintf("f%d.txt", i)
+		if got := f.assembled(f.idOf(name)); got != fmt.Sprintf("file no %d", i) {
+			t.Errorf("%s: server got %q", name, got)
+		}
+	}
+	if f.files != 6 || f.count("multipart/complete") != 6 || len(f.finished) != 1 {
+		t.Errorf("a file was started twice or not completed: %d starts, calls %v", f.files, f.calls)
+	}
+}
+
+func TestSendRefusesAFileThatChangedWhileHashed(t *testing.T) {
+	for name, size := range map[string]int64{"grew": 3, "shrank": 9} { // the file holds 6 bytes
+		it := &item{name: name, path: writeFile(t, name+".log", "abcdef"), size: size}
+		if err := it.hashFile(func(int64) {}); err == nil || !strings.Contains(err.Error(), "changed while it was being read") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	ok := &item{name: "same", path: writeFile(t, "same.log", "abcdef"), size: 6}
+	if err := ok.hashFile(func(int64) {}); err != nil || ok.hash == "" {
+		t.Errorf("unchanged file: hash %q, err %v", ok.hash, err)
+	}
+}
+
+func TestSendRefusesAFileRewrittenWhileItIsSent(t *testing.T) {
+	setup(t)
+	f, _ := newFake(t, 4)
+	path := writeFile(t, "db.bin", "abcdefgh") // two parts
+	f.afterPart = func() {                     // same size, other bytes: only the modification time shows it
+		os.WriteFile(path, []byte("ABCDEFGH"), 0o600)
+		os.Chtimes(path, time.Now().Add(time.Hour), time.Now().Add(time.Hour))
+	}
+
+	_, err := sendCmd(path)
+	if err == nil || !strings.Contains(err.Error(), "changed while it was being sent") {
+		t.Fatalf("err = %v", err)
+	}
+	if f.count("multipart/complete") != 0 || len(f.finished) != 0 {
+		t.Errorf("the rewritten file was completed: %v", f.calls)
+	}
+}
+
+func TestItemUnchangedNoticesASizeOrTimeChange(t *testing.T) {
+	path := writeFile(t, "a.log", "abcdef")
+	it := &item{name: "a.log", path: path, size: 6}
+	if err := it.hashFile(func(int64) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := it.unchanged(); err != nil {
+		t.Errorf("untouched file: %v", err)
+	}
+	later := time.Now().Add(time.Hour)
+	os.Chtimes(path, later, later)
+	if err := it.unchanged(); err == nil {
+		t.Error("a new modification time went unseen")
+	}
+}
+
+// runBatch sends paths like crab send does, on a terminal-like console, and returns the batch to read its bar.
+func runBatch(t *testing.T, url string, paths ...string) (*batch, error) {
+	t.Helper()
+	items, _, err := openItems(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	total, err := hashItems(&console{w: io.Discard, fd: -1}, items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	con := &console{w: &bytes.Buffer{}, tty: true, fd: -1}
+	b := &batch{c: newClient(url, "good"), con: con, meta: map[string]string{}, items: items, total: total, jobs: 4}
+	_, err = b.run()
+	return b, err
+}
+
+// The bar gets its bytes from four places (parts sent, parts already there, files skipped, files resumed
+// in full): whatever the mix, it must end at exactly 100 % with every file counted.
+func TestSharedBarEndsAtTheBatchTotal(t *testing.T) {
+	setup(t)
+	a, b, c := writeFile(t, "a.txt", "aaaaaaaaaa"), writeFile(t, "b.bin", "0123456789AB"), writeFile(t, "c.txt", "cc")
+	check := func(name string, run *batch, err error) {
+		t.Helper()
+		if err != nil || run.shared.done != run.total || run.shared.label != "send 3/3 files" {
+			t.Errorf("%s: bar at %d of %d, label %q, err %v", name, run.shared.done, run.total, run.shared.label, err)
+		}
+	}
+
+	f, srv := newFake(t, 4)
+	f.failPart = "b.bin:3"
+	if _, err := runBatch(t, srv.URL, a, b, c); err == nil {
+		t.Fatal("the cut went unnoticed")
+	}
+	f.failPart = ""
+	resumed, err := runBatch(t, srv.URL, a, b, c) // a and c are on the server in full, b.bin in part
+	check("resumed", resumed, err)
+
+	_, srv = newFake(t, 4)
+	fresh, err := runBatch(t, srv.URL, a, b, c)
+	check("fresh", fresh, err)
+
+	dup, srv := newFake(t, 4)
+	dup.duplicate = true
+	skipped, err := runBatch(t, srv.URL, a, b, c)
+	check("deduplicated", skipped, err)
 }

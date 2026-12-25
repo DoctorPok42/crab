@@ -68,6 +68,16 @@ func (c *console) draw(frame string) {
 
 func (c *console) dim(s string) string { return c.paint("2", s) }
 
+// plainf prints one line when there is no terminal to draw a bar on; with one, it prints nothing.
+func (c *console) plainf(format string, a ...any) {
+	if c.tty {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fmt.Fprintf(c.w, format+"\n", a...)
+}
+
 // spin animates text on the line until stop, which leaves its last value as an info line. text is
 // read at each frame, so it can count. Without a terminal it prints the info line right away.
 // stop may be called more than once.
@@ -137,20 +147,10 @@ type bar struct {
 	base      int64 // bytes already done before this run (resumed parts): not counted in the speed
 	start     time.Time
 	lastDraw  time.Time
-	lastPlain int  // last part number printed in plain mode
-	quiet     bool // one file among many, without --verbose: no summary line, no line for single-part files
-	// For a file inside a batch: the whole batch size, the bytes of the files before this one, and what
-	// this run sent before it since the batch started, so speed and time left do not restart at each file.
-	batchTotal, batchBefore, batchSent int64
-	batchStart                         time.Time
+	lastPlain int // last part number printed in plain mode
 }
 
 // inBatch adds the whole batch to the line: total progress, and a speed and time left over every file.
-func (b *bar) inBatch(total, before, sent int64, start time.Time) *bar {
-	b.batchTotal, b.batchBefore, b.batchSent, b.batchStart = total, before, sent, start
-	return b
-}
-
 func (c *console) bar(label string, total, already int64) *bar {
 	return &bar{c: c, label: label, total: total, done: already, base: already, start: time.Now()}
 }
@@ -159,6 +159,33 @@ func (b *bar) set(done int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.done = done
+	b.redraw()
+}
+
+// add moves the bar by n bytes: parts of several files report to the same bar from their own goroutines.
+func (b *bar) add(n int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.done += n
+	b.redraw()
+}
+
+// skipBytes counts bytes that were already on the instance: they fill the bar but not the speed.
+func (b *bar) skipBytes(n int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.done += n
+	b.base += n
+}
+
+func (b *bar) setLabel(label string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.label = label
+}
+
+// redraw repaints at most every 100 ms; the caller holds b.mu.
+func (b *bar) redraw() {
 	if b.c.tty && time.Since(b.lastDraw) >= 100*time.Millisecond {
 		b.lastDraw = time.Now()
 		b.c.draw(b.line())
@@ -169,23 +196,17 @@ func (b *bar) set(done int64) {
 func (b *bar) plain(n, total int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.c.tty && n != b.lastPlain && !(b.quiet && total == 1) {
+	if !b.c.tty && n != b.lastPlain {
 		b.lastPlain = n
 		fmt.Fprintf(b.c.w, "  %s part %d/%d · %s / %s\n", b.label, n, total, formatBytes(b.done), formatBytes(b.total))
 	}
 }
 
-// finish leaves a summary line in place of the bar. A quiet bar stays on screen until the next one draws.
+// finish leaves a summary line in place of the bar.
 func (b *bar) finish(summary string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.quiet && b.c.tty {
-		b.lastDraw = time.Time{}
-		b.c.draw(b.line()) // show the file at 100 % rather than its last throttled frame
-	}
-	if !b.quiet {
-		b.c.ok("%s %s", summary, b.c.dim(throughput(b.total-b.base, b.done-b.base, time.Since(b.start))))
-	}
+	b.c.ok("%s %s", summary, b.c.dim(throughput(b.total-b.base, b.done-b.base, time.Since(b.start))))
 }
 
 // throughput reads "12.0 MB in 3s · 4.0 MB/s"; the speed is left out when too short to measure.
@@ -211,25 +232,19 @@ func (b *bar) line() string {
 	const width = 24
 	frac := 0.0
 	if b.total > 0 {
-		frac = float64(b.done) / float64(b.total)
+		frac = min(1, float64(b.done)/float64(b.total)) // a file that grew while read goes past its size
 	}
 	filled := int(frac * width)
 	speed := rate(b.done-b.base, time.Since(b.start))
-	remaining, total := b.total-b.done, ""
-	if b.batchTotal > 0 {
-		speed = rate(b.batchSent+b.done-b.base, time.Since(b.batchStart))
-		remaining = b.batchTotal - b.batchBefore - b.done
-		total = fmt.Sprintf("  · total %s / %s", formatBytes(b.batchBefore+b.done), formatBytes(b.batchTotal))
-	}
 	eta := "…"
 	if speed > 0 {
-		eta = formatDuration(time.Duration(float64(remaining) / float64(speed) * float64(time.Second)))
+		eta = formatDuration(time.Duration(float64(max(0, b.total-b.done)) / float64(speed) * float64(time.Second)))
 	}
-	return fmt.Sprintf("  %s %s %3d%%  %s / %s%s  %s",
+	return fmt.Sprintf("  %s %s %3d%%  %s / %s  %s",
 		b.label,
 		b.c.paint("36", strings.Repeat("█", filled))+b.c.dim(strings.Repeat("░", width-filled)),
 		int(frac*100),
-		formatBytes(b.done), formatBytes(b.total), total,
+		formatBytes(b.done), formatBytes(b.total),
 		b.c.dim(fmt.Sprintf("%s/s · %s left", formatBytes(speed), eta)))
 }
 
