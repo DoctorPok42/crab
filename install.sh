@@ -68,6 +68,7 @@ main() {
   # what a release number is made of, so nothing else can be smuggled into them.
   case "$version" in
     "" | *[!0-9A-Za-z.+-]*) fail "invalid version '$version'" ;;
+    *) ;; # a plain release number
   esac
 
   archive="crab_${version}_${os}_${arch}.tar.gz"
