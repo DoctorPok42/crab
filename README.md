@@ -74,6 +74,19 @@ A folder sends every file under it, named by its path (`site/css/main.css`), so 
 
 Before hashing or sending anything, crab checks the instance settings: file size, files per transfer, allowed and blocked types, the `--expire` choices, maintenance. What the instance would refuse halfway is refused at once, every problem listed together. An instance that does not tell its settings is left to judge each file itself.
 
+## From the Finder (macOS)
+
+Right-click files or folders, then **Quick Actions › Send with CrabS3**.
+
+1. A window shows what you send (icon, name) and asks for the folder name (filled in when you send one folder), the expiry, picked from the instance's choices, and an optional password, typed twice. A password under the instance minimum, or two that differ, is caught right there.
+2. A progress window follows the upload: checking files, then bytes sent for one file, or files done for several. **Cancel** stops it; send again and crab resumes where it stopped.
+3. A last window shows the link, already on the clipboard, with **Open Link**. If crab refuses, its message shows instead.
+
+- Homebrew installs it with crab. Otherwise, double-click `macos/Send with CrabS3.workflow` (in the release archive or this repository) and choose Install, or copy it to `~/Library/Services`.
+- It runs the `crab` you installed and your saved `crab login`: log in once in a terminal first. It looks for crab in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin` and `~/go/bin`.
+- Not in the menu? Turn it on in System Settings › Keyboard › Keyboard Shortcuts › Services › Files and Folders.
+- To change it, open the workflow in Automator: its one step is a shell script that runs a JavaScript (JXA) window. `macos/quick-action-test.sh` checks how it reads crab's output.
+
 ## Instance limits
 
 ```sh
@@ -111,8 +124,9 @@ export CRAB_PASSWORD=...   # only for --password
 ## Develop
 
 ```sh
-go test ./...        # unit tests, against a fake CrabS3
-e2e/run.sh           # end-to-end, against a real one
+go test ./...               # unit tests, against a fake CrabS3
+macos/quick-action-test.sh  # the Finder Quick Action, how it reads crab's output (macOS)
+e2e/run.sh                  # end-to-end, against a real one
 ```
 
 `e2e/run.sh` starts a throwaway CrabS3 (Postgres, RustFS and the `doctorpok/crabs3:latest` image, see `e2e/compose.yml`) with Kiri, or Docker when Kiri is not installed. It seeds a user and a token, runs the real `crab` binary against it, then removes everything.
