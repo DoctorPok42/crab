@@ -23,11 +23,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
 )
 
 const headerContentType = "Content-Type"
 
-const sendUsage = "usage: crab send FILE|FOLDER... [--expire 7d] [--max 3] [--password] [--email ADDR [--message TEXT]] [--jobs 4] [-v]"
+const sendUsage = "usage: crab send FILE|FOLDER... [--name NAME] [--expire 7d] [--max 3] [--password] [--email ADDR [--message TEXT]] [--jobs 4] [-v]"
 
 // send uploads one or more files under a single link, following CrabS3/doc/api-cli.md.
 func send(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -58,9 +59,20 @@ func send(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		con.info("%s", con.dim(fmt.Sprintf("%d %s left out (hidden, empty, unreadable or special)", ignored, word)))
 	}
 
+	// Refuse up front what the instance would refuse mid-send.
+	p, err := c.settings(policyKeys...)
+	if err != nil {
+		p = nil // unreadable: nothing is checked here, the server judges each file itself
+	}
+	mayUpload := func() bool { m, err := c.me(); return err != nil || m.IsAdmin } // unknown: let the server say
+	if bad := p.check(items, o.days, mayUpload); len(bad) > 0 {
+		return refusal(bad)
+	}
+
 	meta := o.meta()
 	if o.password {
-		if meta["password"], err = c.checkedPassword(stdin, stderr); err != nil {
+		minLen, _ := p.num("security_file_password_min_length")
+		if meta["password"], err = checkedPassword(stdin, stderr, int(minLen)); err != nil {
 			return err
 		}
 	}
@@ -70,7 +82,7 @@ func send(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	b := &batch{c: c, con: con, meta: meta, items: items, total: total, jobs: o.jobs, detailed: o.verbose || len(items) == 1}
+	b := &batch{c: c, con: con, meta: meta, folderName: o.name, items: items, total: total, jobs: o.jobs, detailed: o.verbose || len(items) == 1}
 	folderID, err := b.run()
 	if err != nil {
 		return err
@@ -93,6 +105,7 @@ type sendOptions struct {
 	days, maxDl    int
 	password       bool
 	email, message string
+	name           string // folder name shown on the link; empty = none sent, the instance falls back to the id
 	verbose        bool
 	jobs           int // parts of one file sent at the same time
 }
@@ -103,6 +116,7 @@ func parseSendArgs(args []string, stderr io.Writer) (sendOptions, error) {
 	fs.SetOutput(stderr)
 	expire := fs.String("expire", "", "expiry in days, e.g. 7d (default: the instance setting)")
 	fs.IntVar(&o.maxDl, "max", 0, "maximum downloads (default: the instance setting)")
+	fs.StringVar(&o.name, "name", "", "name of the shared folder (default: none, the instance shows its id)")
 	fs.BoolVar(&o.password, "password", false, "protect the link with a password (asked, or read from CRAB_PASSWORD)")
 	fs.StringVar(&o.email, "email", "", "email the link to this address")
 	fs.StringVar(&o.message, "message", "", "message added to the email (needs --email)")
@@ -120,6 +134,7 @@ func parseSendArgs(args []string, stderr io.Writer) (sendOptions, error) {
 	if o.days, err = parseDays(*expire); err != nil {
 		return o, err
 	}
+	o.name = strings.TrimSpace(o.name) // blank, e.g. an unset $VAR in CI: no name, like leaving --name out
 	switch {
 	case o.maxDl < 0:
 		return o, errors.New("--max must be positive")
@@ -362,12 +377,13 @@ func askPassword(stdin io.Reader, stderr io.Writer) (string, error) {
 
 // checkedPassword asks for the password and checks its length now: the server checks it only at complete,
 // after every byte is sent.
-func (c *client) checkedPassword(stdin io.Reader, stderr io.Writer) (string, error) {
+// minLen 0 means the instance does not say.
+func checkedPassword(stdin io.Reader, stderr io.Writer, minLen int) (string, error) {
 	pw, err := askPassword(stdin, stderr)
 	if err != nil {
 		return "", err
 	}
-	if minLen, ok := c.setting("security_file_password_min_length"); ok && len(pw) < minLen {
+	if minLen > 0 && len(utf16.Encode([]rune(pw))) < minLen { // JavaScript's length, as the server counts
 		return "", fmt.Errorf("the password must be at least %d characters long", minLen)
 	}
 	return pw, nil
@@ -393,13 +409,15 @@ func summary(days, maxDl int, password bool, email string) string {
 
 // batch sends files under one folder, hence one link. Its state is saved as it goes, so a rerun resumes.
 type batch struct {
-	c     *client
-	con   *console
-	meta  map[string]string
-	items []*item
-	key   string
-	st    state
-	total int64 // bytes of every file, for the batch progress
+	c    *client
+	con  *console
+	meta map[string]string
+	// folderName is sent with finish, complete and dedupe-check; empty means the field is left out.
+	folderName string
+	items      []*item
+	key        string
+	st         state
+	total      int64 // bytes of every file, for the batch progress
 	// jobs is how many requests are in flight at once: files are sent by min(jobs, files) workers,
 	// and each worker sends partJobs parts of its file at a time, so the total stays near jobs.
 	jobs, partJobs int
@@ -568,7 +586,7 @@ func (b *batch) completeAll(toComplete []*pending) error {
 	if err != nil {
 		return err
 	}
-	return b.c.postJSON("/api/upload/multipart/finish", map[string]any{"folderId": b.st.FolderID}, nil)
+	return b.c.postJSON("/api/upload/multipart/finish", b.withName(map[string]any{"folderId": b.st.FolderID}), nil)
 }
 
 // printSummary is the one line a batch leaves without --verbose.
@@ -592,6 +610,14 @@ func (b *batch) save() {
 	if err := saveState(b.key, b.st); err != nil {
 		b.con.warn("cannot save resume state: %v", err)
 	}
+}
+
+// withName adds folderName to a request body, only when --name was given.
+func (b *batch) withName(body map[string]any) map[string]any {
+	if b.folderName != "" {
+		body["folderName"] = b.folderName
+	}
+	return body
 }
 
 func (b *batch) metaFor(it *item) map[string]string {
@@ -676,9 +702,9 @@ func (b *batch) resumeSession(i int, it *item) (sess session, skip bool, err err
 // complete turns a sent file into a real file on the instance, and records it so a rerun skips it.
 func (b *batch) complete(p *pending) error {
 	it := b.items[p.i]
-	if err := b.c.postJSON("/api/upload/multipart/complete", map[string]any{
+	if err := b.c.postJSON("/api/upload/multipart/complete", b.withName(map[string]any{
 		"fileId": b.st.Files[p.i].FileID, "folderId": b.st.FolderID, "uploadId": p.uploadID, "parts": p.parts, "metadata": b.metaFor(it),
-	}, nil); err != nil {
+	}), nil); err != nil {
 		return err
 	}
 	b.mark(p.i, markDone)
@@ -706,7 +732,7 @@ func (b *batch) dedupe(it *item) (bool, error) {
 	var res struct {
 		Duplicate bool `json:"duplicate"`
 	}
-	err := b.c.postJSON("/api/upload/dedupe-check", map[string]any{"hash": it.hash, "folderId": b.st.FolderID, "metadata": b.metaFor(it)}, &res)
+	err := b.c.postJSON("/api/upload/dedupe-check", b.withName(map[string]any{"hash": it.hash, "folderId": b.st.FolderID, "metadata": b.metaFor(it)}), &res)
 	return res.Duplicate, err
 }
 
