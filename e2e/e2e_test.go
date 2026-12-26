@@ -254,6 +254,46 @@ func TestSendBatchWithPassword(t *testing.T) {
 	}
 }
 
+func TestSendNamesTheFolder(t *testing.T) {
+	path, _ := randomFile(t, "a.txt", 1000)
+	r := run{home: t.TempDir(), url: baseURL}
+
+	link, stderr, err := r.crab(t, "send", path, "--name", "Rapport Q4", "--expire", "1d")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, stderr)
+	}
+	var folder struct {
+		Files []struct {
+			FolderName string `json:"folderName"`
+		} `json:"files"`
+	}
+	getJSON(t, baseURL+"/api/checkfile?folderId="+url.QueryEscape(lastSegment(link)), &folder)
+	if len(folder.Files) != 1 || folder.Files[0].FolderName != "Rapport Q4" {
+		t.Errorf("folder = %+v", folder)
+	}
+}
+
+// The instance defaults block .exe and offer 1, 7, 14, 21 and 30 days: crab must read them with a user's token.
+func TestSendRefusesUpFrontAndLimitsShowsTheSettings(t *testing.T) {
+	path, _ := randomFile(t, "tool.exe", 1000)
+	r := run{home: t.TempDir(), url: baseURL}
+
+	_, stderr, err := r.crab(t, "send", path, "--expire", "1d")
+	if err == nil || !strings.Contains(stderr, "the instance would refuse this send") || !strings.Contains(stderr, "tool.exe: .exe files are not accepted") {
+		t.Errorf("err = %v, stderr:\n%s", err, stderr)
+	}
+
+	out, stderr, err := r.crab(t, "limits")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, stderr)
+	}
+	for _, want := range []string{".exe", "1, 7, 14, 21, 30 days", "at least 8 characters"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("limits lacks %q:\n%s", want, out)
+		}
+	}
+}
+
 func TestSendFolderKeepsItsTree(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "proj")
 	files := map[string][]byte{"a.txt": []byte("alpha"), "sub/b.bin": make([]byte, 3000)}

@@ -61,6 +61,7 @@ crab send contract.pdf --password --email bob@example.com --message "Signed copy
 
 - Prints the share link (alone on stdout, so `link=$(crab send …)` works) and copies it to the clipboard.
 - `--expire` is in whole days, `--max` is a download count. Leave them out to use the instance defaults.
+- `--name` names the shared folder, as on the site. Leave it out or blank and the instance shows the folder id.
 - `--password` asks for it twice, hidden. In CI, set `CRAB_PASSWORD` instead. A password shorter than the instance minimum is refused before anything is sent.
 - `--email` sends the link to someone; `--message` adds a note.
 - **Connection dropped, or Ctrl-C?** Nothing shows on the instance yet: files appear only once the whole batch is sent. Run the same command again: only the missing parts are sent, and the link stays the same. Never rerun it? The instance cleans up unfinished uploads by itself.
@@ -70,6 +71,16 @@ crab send contract.pdf --password --email bob@example.com --message "Signed copy
 In a terminal you get one live progress bar (speed, time left, files done out of the total); in CI or a log file, plain lines. Several files end with a single summary line: add `-v` for one line per file. `NO_COLOR=1` turns colors off.
 
 A folder sends every file under it, named by its path (`site/css/main.css`), so the download ZIP rebuilds the tree. Hidden files and folders (`.git`, `.DS_Store`), empty or unreadable files and symlinks inside it are left out, and crab says how many. The folder itself may be a symlink. A path over 4000 characters once escaped is refused (accents and non-Latin letters count 6 to 9 each). Two files with the same name are refused, since the link only shows names.
+
+Before hashing or sending anything, crab checks the instance settings: file size, files per transfer, allowed and blocked types, the `--expire` choices, maintenance. What the instance would refuse halfway is refused at once, every problem listed together. An instance that does not tell its settings is left to judge each file itself.
+
+## Instance limits
+
+```sh
+crab limits
+```
+
+Shows what your instance accepts, as set by its admin: maximum file size, files per transfer, allowed and blocked types, the expiry choices for `--expire`, the defaults when you leave `--expire` and `--max` out, the minimum file password length, the most views for a secret, and whether maintenance is on.
 
 ## Share a secret
 

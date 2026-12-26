@@ -92,22 +92,27 @@ func (c *client) postJSON(path string, body, out any) error {
 	return c.do(req, out)
 }
 
+// settings reads instance settings in one request; a key the instance does not know is absent.
+func (c *client) settings(keys ...string) (policy, error) {
+	req, _ := http.NewRequest(http.MethodGet, c.url+"/api/settings?keys="+strings.Join(keys, ","), nil)
+	var res struct {
+		Settings policy `json:"settings"`
+	}
+	err := c.do(req, &res)
+	return res.Settings, err
+}
+
 // setting reads a numeric instance setting; ok is false when the instance does not say, or says 0.
 func (c *client) setting(key string) (int, bool) {
-	req, _ := http.NewRequest(http.MethodGet, c.url+"/api/settings?keys="+key, nil)
-	var res struct {
-		Settings map[string]any `json:"settings"`
-	}
-	if c.do(req, &res) != nil {
-		return 0, false
-	}
-	n, ok := res.Settings[key].(float64)
-	return int(n), ok && n > 0
+	p, err := c.settings(key)
+	n, ok := p.num(key)
+	return int(n), err == nil && ok && n > 0
 }
 
 type me struct {
-	ID    int    `json:"id"`
-	Email string `json:"email"`
+	ID      int    `json:"id"`
+	Email   string `json:"email"`
+	IsAdmin bool   `json:"isAdmin"`
 }
 
 func (c *client) me() (me, error) {

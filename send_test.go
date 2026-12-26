@@ -25,6 +25,8 @@ type fakeCrabS3 struct {
 	chunkSize     int64
 	minPassword   int             // security_file_password_min_length, 0 = not exposed
 	maxViews      int             // security_secret_max_views, 0 = not exposed
+	policy        map[string]any  // more settings answered by /api/settings
+	admin         bool            // isAdmin answered by /api/auth/me
 	duplicate     bool            // dedupe-check answers duplicate: true
 	failPart      string          // "name:n" answers 500 to part n of the file called name
 	failRoute     string          // route answering 500, e.g. "multipart/complete"
@@ -43,6 +45,8 @@ type fakeCrabS3 struct {
 	completed     map[string]map[string]any // fileID → complete body
 	calls         []string
 	finished      []string       // folderIds sent to finish
+	finishBody    map[string]any // last body sent to finish
+	dedupeBody    map[string]any // last body sent to dedupe-check
 	secret        map[string]any // body sent to secret/upload
 }
 
@@ -94,6 +98,27 @@ func (f *fakeCrabS3) hold(d time.Duration) {
 	time.Sleep(d)
 }
 
+// settings answers like the real route: only the keys asked for, so a key missing from policyKeys shows.
+func (f *fakeCrabS3) settings(keys string) map[string]any {
+	all := map[string]any{}
+	if f.minPassword > 0 {
+		all["security_file_password_min_length"] = f.minPassword
+	}
+	if f.maxViews > 0 {
+		all["security_secret_max_views"] = f.maxViews
+	}
+	for k, v := range f.policy {
+		all[k] = v
+	}
+	asked := map[string]any{}
+	for _, k := range strings.Split(keys, ",") {
+		if v, ok := all[k]; ok {
+			asked[k] = v
+		}
+	}
+	return asked
+}
+
 func (f *fakeCrabS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/api/upload/"), "/api/")
 	if f.slow == name {
@@ -122,19 +147,15 @@ func (f *fakeCrabS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch name {
 	case "settings":
-		settings := map[string]any{}
-		if f.minPassword > 0 {
-			settings["security_file_password_min_length"] = f.minPassword
-		}
-		if f.maxViews > 0 {
-			settings["security_secret_max_views"] = f.maxViews
-		}
-		reply(map[string]any{"settings": settings})
+		reply(map[string]any{"settings": f.settings(r.URL.Query().Get("keys"))})
+	case "auth/me":
+		reply(map[string]any{"id": 1, "email": "me@example.com", "isAdmin": f.admin})
 	case "secret/upload":
 		f.secret = body
 		w.WriteHeader(http.StatusCreated)
 		reply(map[string]any{"id": "sec-1"})
 	case "dedupe-check":
+		f.dedupeBody = body
 		reply(map[string]any{"duplicate": f.duplicate})
 	case "multipart/start":
 		f.files++
@@ -160,6 +181,7 @@ func (f *fakeCrabS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(map[string]any{"folderId": body["folderId"]})
 	case "multipart/finish":
 		f.finished = append(f.finished, body["folderId"].(string))
+		f.finishBody = body
 		reply(map[string]any{"message": "Upload finished successfully"})
 	default:
 		http.NotFound(w, r)
@@ -407,6 +429,46 @@ func TestSendDuplicateSkipsUpload(t *testing.T) {
 	}
 }
 
+func TestSendNameGoesToCompleteAndFinish(t *testing.T) {
+	setup(t)
+	f, _ := newFake(t, 100)
+	if _, err := sendCmd(writeFile(t, "a.txt", "abc"), "--name", "  Rapport Q4 "); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.completed["file-1"]["folderName"]; got != "Rapport Q4" {
+		t.Errorf("complete folderName = %v", got)
+	}
+	if got := f.finishBody["folderName"]; got != "Rapport Q4" {
+		t.Errorf("finish folderName = %v", got)
+	}
+}
+
+func TestSendNameReachesDedupeCheck(t *testing.T) {
+	setup(t)
+	f, _ := newFake(t, 100)
+	f.duplicate = true // every file already there: dedupe-check is the only request that names the folder
+	if _, err := sendCmd(writeFile(t, "a.txt", "abc"), "--name", "Rapport Q4"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.dedupeBody["folderName"]; got != "Rapport Q4" {
+		t.Errorf("dedupe-check folderName = %v", got)
+	}
+}
+
+func TestSendWithoutNameSendsNoFolderName(t *testing.T) {
+	setup(t)
+	f, _ := newFake(t, 100)
+	if _, err := sendCmd(writeFile(t, "a.txt", "abc"), "--name", "  "); err != nil { // blank counts as no name
+		t.Fatal(err)
+	}
+	if _, ok := f.completed["file-1"]["folderName"]; ok {
+		t.Errorf("complete sent folderName: %v", f.completed["file-1"])
+	}
+	if _, ok := f.finishBody["folderName"]; ok {
+		t.Errorf("finish sent folderName: %v", f.finishBody)
+	}
+}
+
 func TestSendPasswordAndEmail(t *testing.T) {
 	setup(t)
 	f, _ := newFake(t, 100)
@@ -426,11 +488,12 @@ func TestSendChecksPasswordLengthBeforeUploading(t *testing.T) {
 	setup(t)
 	f, _ := newFake(t, 100)
 	f.minPassword = 8
-	t.Setenv("CRAB_PASSWORD", "short")
-
-	_, err := sendCmd(writeFile(t, "a.txt", "abc"), "--password")
-	if err == nil || !strings.Contains(err.Error(), "at least 8 characters") {
-		t.Fatalf("err = %v", err)
+	for _, pw := range []string{"short", "ééééé"} { // 5 characters, though 10 bytes
+		t.Setenv("CRAB_PASSWORD", pw)
+		_, err := sendCmd(writeFile(t, "a.txt", "abc"), "--password")
+		if err == nil || !strings.Contains(err.Error(), "at least 8 characters") {
+			t.Fatalf("%q: err = %v", pw, err)
+		}
 	}
 	if f.count("multipart/start") != 0 || f.count("dedupe-check") != 0 {
 		t.Errorf("uploaded despite a short password: %v", f.calls)
