@@ -11,7 +11,10 @@ import (
 	"text/tabwriter"
 )
 
-const limitsUsage = "usage: crab limits"
+const (
+	limitsUsage = "usage: crab limits"
+	noLimit     = "no limit"
+)
 
 // policyKeys are the instance settings that shape a send or a secret (CrabS3 types/settings.types.ts).
 var policyKeys = []string{
@@ -73,8 +76,8 @@ func (p policy) check(items []*item, days int, admin func() bool) []string {
 	if on, _ := p["maintenance_mode"].(bool); on && !admin() {
 		bad = append(bad, "the instance is in maintenance: uploads are paused")
 	}
-	if max, ok := p.num("upload_max_files_per_folder"); ok && max > 0 && int64(len(items)) > max {
-		bad = append(bad, fmt.Sprintf("%d files, over the %d allowed in one transfer", len(items), max))
+	if maxFiles, ok := p.num("upload_max_files_per_folder"); ok && maxFiles > 0 && int64(len(items)) > maxFiles {
+		bad = append(bad, fmt.Sprintf("%d files, over the %d allowed in one transfer", len(items), maxFiles))
 	}
 	if choices := p.days("upload_expiration_days"); days > 0 && len(choices) > 0 && !slices.Contains(choices, days) {
 		bad = append(bad, fmt.Sprintf("--expire %dd is not offered here: choose %s", days, joinDays(choices)))
@@ -179,9 +182,9 @@ func (p policy) rows() [][2]string {
 		if n, _ := p.num("upload_max_file_size"); n > 0 {
 			return formatBytes(n)
 		}
-		return "no limit"
+		return noLimit
 	})
-	add("upload_max_files_per_folder", "Files per transfer", count("upload_max_files_per_folder", "no limit", "up to %d"))
+	add("upload_max_files_per_folder", "Files per transfer", count("upload_max_files_per_folder", noLimit, "up to %d"))
 	add("upload_allowed_extensions", "Allowed types", func() string { return list(p.extensions("upload_allowed_extensions"), "any") })
 	add("upload_blocked_extensions", "Blocked types", func() string { return list(p.extensions("upload_blocked_extensions"), "none") })
 	add("upload_expiration_days", "Expiry choices (--expire)", func() string {
@@ -193,6 +196,6 @@ func (p policy) rows() [][2]string {
 	add("upload_default_expiry_days", "Default expiry", count("upload_default_expiry_days", "never", "%d days"))
 	add("upload_default_max_downloads", "Default max downloads", count("upload_default_max_downloads", "unlimited", "%d"))
 	add("security_file_password_min_length", "File password", count("security_file_password_min_length", "no minimum", "at least %d characters"))
-	add("security_secret_max_views", "Secret views (--views)", count("security_secret_max_views", "no limit", "up to %d"))
+	add("security_secret_max_views", "Secret views (--views)", count("security_secret_max_views", noLimit, "up to %d"))
 	return rows
 }

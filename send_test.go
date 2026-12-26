@@ -98,6 +98,27 @@ func (f *fakeCrabS3) hold(d time.Duration) {
 	time.Sleep(d)
 }
 
+// settings answers like the real route: only the keys asked for, so a key missing from policyKeys shows.
+func (f *fakeCrabS3) settings(keys string) map[string]any {
+	all := map[string]any{}
+	if f.minPassword > 0 {
+		all["security_file_password_min_length"] = f.minPassword
+	}
+	if f.maxViews > 0 {
+		all["security_secret_max_views"] = f.maxViews
+	}
+	for k, v := range f.policy {
+		all[k] = v
+	}
+	asked := map[string]any{}
+	for _, k := range strings.Split(keys, ",") {
+		if v, ok := all[k]; ok {
+			asked[k] = v
+		}
+	}
+	return asked
+}
+
 func (f *fakeCrabS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/api/upload/"), "/api/")
 	if f.slow == name {
@@ -126,23 +147,7 @@ func (f *fakeCrabS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch name {
 	case "settings":
-		settings := map[string]any{}
-		if f.minPassword > 0 {
-			settings["security_file_password_min_length"] = f.minPassword
-		}
-		if f.maxViews > 0 {
-			settings["security_secret_max_views"] = f.maxViews
-		}
-		for k, v := range f.policy {
-			settings[k] = v
-		}
-		asked := map[string]any{} // like the real route: only the keys asked for, so a key missing from policyKeys shows
-		for _, k := range strings.Split(r.URL.Query().Get("keys"), ",") {
-			if v, ok := settings[k]; ok {
-				asked[k] = v
-			}
-		}
-		reply(map[string]any{"settings": asked})
+		reply(map[string]any{"settings": f.settings(r.URL.Query().Get("keys"))})
 	case "auth/me":
 		reply(map[string]any{"id": 1, "email": "me@example.com", "isAdmin": f.admin})
 	case "secret/upload":
