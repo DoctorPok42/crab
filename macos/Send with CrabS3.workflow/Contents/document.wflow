@@ -1,0 +1,428 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AMApplicationBuild</key>
+	<string>523</string>
+	<key>AMApplicationVersion</key>
+	<string>2.10</string>
+	<key>AMDocumentVersion</key>
+	<string>2</string>
+	<key>actions</key>
+	<array>
+		<dict>
+			<key>action</key>
+			<dict>
+				<key>AMAccepts</key>
+				<dict>
+					<key>Container</key>
+					<string>List</string>
+					<key>Optional</key>
+					<true/>
+					<key>Types</key>
+					<array>
+						<string>com.apple.cocoa.string</string>
+					</array>
+				</dict>
+				<key>AMActionVersion</key>
+				<string>2.0.3</string>
+				<key>AMApplication</key>
+				<array>
+					<string>Automator</string>
+				</array>
+				<key>AMParameterProperties</key>
+				<dict>
+					<key>COMMAND_STRING</key>
+					<dict/>
+					<key>CheckedForUserDefaultShell</key>
+					<dict/>
+					<key>inputMethod</key>
+					<dict/>
+					<key>shell</key>
+					<dict/>
+					<key>source</key>
+					<dict/>
+				</dict>
+				<key>AMProvides</key>
+				<dict>
+					<key>Container</key>
+					<string>List</string>
+					<key>Types</key>
+					<array>
+						<string>com.apple.cocoa.string</string>
+					</array>
+				</dict>
+				<key>ActionBundlePath</key>
+				<string>/System/Library/Automator/Run Shell Script.action</string>
+				<key>ActionName</key>
+				<string>Run Shell Script</string>
+				<key>ActionParameters</key>
+				<dict>
+					<key>COMMAND_STRING</key>
+					<string># Finder Quick Action: send the selected files and folders to CrabS3 with crab (see README, "From the Finder").
+# The Finder gives no shell PATH: look where Homebrew, install.sh and go install put crab.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/go/bin:$PATH"
+exec /usr/bin/osascript -l JavaScript - "$(command -v crab)" "$@" &lt;&lt;'JS'
+ObjC.import('Cocoa')
+
+// &lt;parse&gt; pure helpers, checked by macos/quick-action-test.sh
+// limits reads the lines of `crab limits` the form needs; anything missing stays undefined.
+function parseLimits(text) {
+  const get = (label) =&gt; (text.match(new RegExp('^' + label + '\\s+(.+)$', 'm')) || [])[1]
+  const nums = (s) =&gt; (s || '').match(/\d+/g) || []
+  return {
+    choices: nums(get('Expiry choices \\(--expire\\)')).map(Number),
+    defaultDays: Number(nums(get('Default expiry'))[0]) || undefined,
+    minPassword: Number(nums(get('File password'))[0]) || 0,
+  }
+}
+
+// bytes reads crab's sizes back ("213 B", "12.0 MB"): powers of 1000, as crab prints them.
+function bytes(s) {
+  const m = s.trim().match(/^([\d.]+) ([kMGTP]?)B$/)
+  return m ? Number(m[1]) * Math.pow(1000, ' kMGTP'.indexOf(m[2] || ' ')) : NaN
+}
+
+// progress turns what crab printed so far (no terminal, --verbose) into {step, fraction, detail}.
+// shortcut: reads crab's human output, so a reworded line only falls back to an indeterminate bar; add a machine-readable mode to crab if that bites.
+function parseProgress(log) {
+  const lines = log.split('\n')
+  const files = Number((log.match(/^› (\d+) files [\d.]+ [kMGTP]?B$/m) || [])[1]) || 1 // crab counts the files inside folders
+  const hashed = lines.findIndex((l) =&gt; /^✓ Hashed /.test(l))
+  if (hashed &lt; 0) return { step: lines.some((l) =&gt; /^› /.test(l)) ? 'Checking files…' : 'Preparing…' }
+  let fraction, detail
+  for (const l of lines.slice(hashed + 1)) {
+    const m = l.match(/ part \d+\/\d+ · (.+) \/ (.+)$/) // one file: bytes so far / total
+    if (m) {
+      fraction = bytes(m[1]) / bytes(m[2])
+      detail = m[1] + ' of ' + m[2]
+    }
+  }
+  if (files &gt; 1) {
+    const done = lines.slice(hashed + 1).filter((l) =&gt; /^✓ /.test(l) &amp;&amp; !/^✓ (Link copied|Sent \d+ files)/.test(l)).length
+    fraction = done / files
+    detail = done + ' of ' + files + ' files'
+  }
+  return { step: 'Sending…', fraction: isFinite(fraction) ? fraction : undefined, detail }
+}
+
+// failure keeps crab's own error line, without the progress lines before it.
+function parseFailure(log) {
+  const err = log.split('\n').filter((l) =&gt; /^crab: /.test(l)).map((l) =&gt; l.slice(6))
+  return err.length ? err.join('\n') : log.trim().split('\n').slice(-3).join('\n') || 'crab stopped without saying why.'
+}
+// &lt;/parse&gt;
+
+const app = $.NSApplication.sharedApplication
+const fm = $.NSFileManager.defaultManager
+let cancelTarget // the Cancel button holds its target weakly: kept here, or the JS garbage collector frees it and the click does nothing
+
+function run(argv) {
+  const [crab, ...paths] = argv
+  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
+  app.finishLaunching // without it macOS refuses to bring osascript forward: its windows show without keyboard focus
+  if (!crab) return alert('crab is not installed', 'In a terminal: brew install doctorpok42/tap/crab, then crab login.')
+  if (!paths.length) return
+
+  const icon = $.NSWorkspace.sharedWorkspace.iconForFiles(paths)
+  const what = paths.length &gt; 1 ? paths.length + ' items' : basename(paths[0])
+
+  const limits = exec(crab, ['limits'])
+  const lim = parseLimits(limits.code === 0 ? limits.out : '') // an instance that tells no settings still takes files; crab send reports real errors
+
+  const opts = form({ icon, what, lim, paths })
+  if (!opts) return
+
+  const args = ['send', '--verbose']
+  if (opts.days) args.push('--expire', String(opts.days))
+  if (opts.name) args.push('--name', opts.name)
+  if (opts.password) args.push('--password')
+  const res = sendWithProgress(crab, args.concat(paths), opts.password, { icon, what })
+  if (res.cancelled) return
+  if (res.code !== 0) return alert('Could not send ' + what, parseFailure(res.err))
+  done(res.out.trim().split('\n').pop(), res.err, icon)
+}
+
+// form shows the options and returns them, or nothing on Cancel. It asks again until they are valid.
+function form({ icon, what, lim, paths }) {
+  const single = paths.length === 1 &amp;&amp; isDir(paths[0])
+  const days = lim.choices.length ? lim.choices : [1, 7, 14, 30] // an instance that lists none takes any number of days
+  const titles = days.map((d) =&gt; d + (d === 1 ? ' day' : ' days') + (d === lim.defaultDays ? ' (default)' : ''))
+  if (!lim.choices.length) titles.unshift('Instance default')
+  let state = { name: single ? basename(paths[0]) : '', dayIndex: Math.max(0, titles.findIndex((t) =&gt; t.endsWith('(default)'))), password: '', confirm: '', error: '' }
+
+  for (;;) {
+    const a = $.NSAlert.alloc.init
+    a.messageText = 'Send with CrabS3'
+    a.informativeText = what
+    a.icon = icon
+    a.addButtonWithTitle('Send')
+    a.addButtonWithTitle('Cancel')
+
+    const W = 340, rowH = 30, rows = 4, errH = state.error ? 34 : 0
+    const box = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, W, rows * rowH + errH))
+    const y = (i) =&gt; errH + (rows - 1 - i) * rowH
+    const row = (i, text, control, h = 22) =&gt; {
+      const l = $.NSTextField.labelWithString(text)
+      l.alignment = $.NSTextAlignmentRight
+      l.frame = $.NSMakeRect(0, y(i) + 3, 104, 18)
+      control.frame = $.NSMakeRect(112, y(i), W - 112, h)
+      box.addSubview(l)
+      box.addSubview(control)
+      return control
+    }
+    const name = row(0, 'Folder name', textField($.NSTextField, 'Optional, shown on the link', state.name))
+    const expire = row(1, 'Expires after', $.NSPopUpButton.alloc.initWithFramePullsDown($.NSZeroRect, false), 26)
+    expire.addItemsWithTitles(titles)
+    expire.selectItemAtIndex(state.dayIndex)
+    const hint = lim.minPassword ? 'Optional, at least ' + lim.minPassword + ' characters' : 'Optional'
+    const pw = row(2, 'Password', textField($.NSSecureTextField, hint, state.password))
+    const confirm = row(3, 'Confirm', textField($.NSSecureTextField, 'Same password again', state.confirm))
+    if (state.error) {
+      const e = $.NSTextField.wrappingLabelWithString(state.error)
+      e.textColor = $.NSColor.systemRedColor
+      e.frame = $.NSMakeRect(112, 0, W - 112, errH - 4)
+      box.addSubview(e)
+    }
+    a.accessoryView = box
+    keepVisible(a.window)
+    a.layout
+    a.window.initialFirstResponder = state.error.includes('assword') ? pw : name
+
+    if (runModal(a) !== $.NSAlertFirstButtonReturn) return null
+    state = { name: name.stringValue.js.trim(), dayIndex: expire.indexOfSelectedItem, password: pw.stringValue.js, confirm: confirm.stringValue.js, error: '' }
+    if (state.password &amp;&amp; state.password.length &lt; lim.minPassword) state.error = 'The password needs at least ' + lim.minPassword + ' characters.'
+    else if (state.password !== state.confirm) state.error = 'The passwords differ.'
+    if (state.error) continue
+    const chosen = lim.choices.length ? days[state.dayIndex] : days[state.dayIndex - 1]
+    return { name: state.name, days: chosen, password: state.password }
+  }
+}
+
+// sendWithProgress runs crab in a small window with a progress bar and a Cancel button.
+function sendWithProgress(crab, args, password, { icon, what }) {
+  const W = 420, H = 124
+  const win = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, W, H), $.NSWindowStyleMaskTitled, $.NSBackingStoreBuffered, false)
+  win.title = 'CrabS3'
+  win.level = $.NSFloatingWindowLevel
+  keepVisible(win)
+  const view = win.contentView
+  const add = (v, x, y, w, h) =&gt; { v.frame = $.NSMakeRect(x, y, w, h); view.addSubview(v); return v }
+  add($.NSImageView.imageViewWithImage(icon), 20, H - 72, 48, 48)
+  const title = add($.NSTextField.labelWithString('Sending ' + what + ' to CrabS3'), 84, H - 40, W - 104, 18)
+  title.font = $.NSFont.boldSystemFontOfSize(13)
+  title.lineBreakMode = $.NSLineBreakByTruncatingMiddle
+  const bar = add($.NSProgressIndicator.alloc.init, 84, H - 66, W - 104, 20)
+  bar.indeterminate = true
+  bar.startAnimation(null)
+  const detail = add($.NSTextField.labelWithString('Preparing…'), 84, H - 86, W - 104, 16)
+  detail.font = $.NSFont.systemFontOfSize(11)
+  detail.textColor = $.NSColor.secondaryLabelColor
+
+  let cancelled = false
+  ObjC.registerSubclass({ name: 'CrabS3Cancel', methods: { 'cancel:': { types: ['void', ['id']], implementation: () =&gt; { cancelled = true } } } })
+  cancelTarget = $.CrabS3Cancel.alloc.init
+  const cancel = add($.NSButton.buttonWithTitleTargetAction('Cancel', cancelTarget, 'cancel:'), W - 110, 12, 90, 28)
+  cancel.keyEquivalent = '\x1b'
+  win.center
+  win.makeKeyAndOrderFront(null)
+  app.activateIgnoringOtherApps(true)
+
+  const dir = $.NSTemporaryDirectory().js
+  const outPath = dir + 'crabs3-out-' + Date.now(), errPath = outPath.replace('-out-', '-err-')
+  const task = $.NSTask.alloc.init
+  task.executableURL = $.NSURL.fileURLWithPath(crab)
+  task.arguments = args
+  const env = $.NSProcessInfo.processInfo.environment.mutableCopy
+  if (password) env.setObjectForKey(password, 'CRAB_PASSWORD')
+  task.environment = env
+  task.standardOutput = writeHandle(outPath)
+  task.standardError = writeHandle(errPath)
+  task.standardInput = $.NSFileHandle.fileHandleWithNullDevice
+  if (!task.launchAndReturnError(null)) {
+    win.close
+    return { code: 1, out: '', err: 'crab: could not start ' + crab }
+  }
+
+  while (task.running) {
+    pump(0.15)
+    if (cancelled) { task.terminate; task.waitUntilExit; break } // crab resumes from its saved state next time
+    const log = read(errPath)
+    if (!log) continue // read mid-character: keep the last state
+    const p = parseProgress(log)
+    detail.stringValue = p.detail ? p.detail : p.step
+    if (p.fraction !== undefined) {
+      if (bar.indeterminate) { bar.stopAnimation(null); bar.indeterminate = false }
+      bar.doubleValue = Math.min(99, p.fraction * 100)
+    }
+  }
+  win.close
+  const res = { code: task.terminationStatus, out: read(outPath), err: read(errPath), cancelled }
+  fm.removeItemAtPathError(outPath, null)
+  fm.removeItemAtPathError(errPath, null)
+  return res
+}
+
+// done shows the link, already on the clipboard, with crab's summary (expiry, downloads, password).
+function done(link, log, icon) {
+  const a = $.NSAlert.alloc.init
+  a.messageText = 'Link copied to the clipboard'
+  const summary = ((log.split('Link copied to the clipboard\n')[1] || '').match(/^› (.+)$/m) || [])[1] // printed only when an option was set
+  a.informativeText = summary || 'Paste it anywhere to share.'
+  a.icon = icon
+  a.addButtonWithTitle('Done')
+  a.addButtonWithTitle('Open Link')
+  const f = textField($.NSTextField, '', link)
+  f.editable = false
+  f.selectable = true
+  f.sizeToFit
+  f.frame = $.NSMakeRect(0, 0, Math.max(340, f.frame.size.width + 12), 22) // the whole link, never cut
+  a.accessoryView = f
+  keepVisible(a.window)
+  if (runModal(a) === $.NSAlertSecondButtonReturn) $.NSWorkspace.sharedWorkspace.openURL($.NSURL.URLWithString(link))
+}
+
+function alert(title, text) {
+  const a = $.NSAlert.alloc.init
+  a.messageText = title
+  a.informativeText = text
+  a.alertStyle = $.NSAlertStyleCritical
+  keepVisible(a.window)
+  runModal(a)
+}
+
+// runModal brings the window forward with the keyboard focus, then waits for a button.
+function runModal(a) {
+  app.activateIgnoringOtherApps(true)
+  return a.runModal
+}
+
+function textField(cls, placeholder, value) {
+  const f = cls.alloc.initWithFrame($.NSZeroRect)
+  f.placeholderString = placeholder
+  f.stringValue = value
+  f.cell.scrollable = true // one line that scrolls: a long link or name would wrap out of sight
+  return f
+}
+
+// keepVisible stops a window from hiding when another app comes forward (panels do by default), and shows it
+// on every desktop and over full-screen apps: osascript has no Dock icon or Cmd-Tab entry to bring it back.
+function keepVisible(win) {
+  win.hidesOnDeactivate = false
+  win.collectionBehavior = $.NSWindowCollectionBehaviorCanJoinAllSpaces | $.NSWindowCollectionBehaviorFullScreenAuxiliary
+}
+
+// pump handles window events (the Cancel button) for up to sec seconds.
+function pump(sec) {
+  const until = $.NSDate.dateWithTimeIntervalSinceNow(sec)
+  for (;;) {
+    const ev = app.nextEventMatchingMaskUntilDateInModeDequeue($.NSAnyEventMask, until, $.NSDefaultRunLoopMode, true)
+    if (ev.isNil()) return
+    app.sendEvent(ev)
+  }
+}
+
+// exec runs cmd for 10 s at most: an instance that does not answer must not keep the form from showing.
+function exec(cmd, args) {
+  const t = $.NSTask.alloc.init
+  t.executableURL = $.NSURL.fileURLWithPath(cmd)
+  t.arguments = args
+  const out = $.NSPipe.pipe, err = $.NSPipe.pipe
+  t.standardOutput = out
+  t.standardError = err
+  if (!t.launchAndReturnError(null)) return { code: 1, out: '', err: 'crab: could not start ' + cmd }
+  const deadline = Date.now() + 10000
+  while (t.running &amp;&amp; Date.now() &lt; deadline) delay(0.05)
+  if (t.running) t.terminate // its output is small, so the pipes cannot fill and block it meanwhile
+  const o = out.fileHandleForReading.readDataToEndOfFile, e = err.fileHandleForReading.readDataToEndOfFile
+  t.waitUntilExit
+  return { code: t.terminationStatus, out: text(o), err: text(e) }
+}
+
+function writeHandle(path) {
+  fm.createFileAtPathContentsAttributes(path, $(), $()) // $() is nil; JS null would arrive as NSNull
+  return $.NSFileHandle.fileHandleForWritingAtPath(path)
+}
+const read = (path) =&gt; ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null)) || ''
+const text = (data) =&gt; ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)) || ''
+const basename = (p) =&gt; ObjC.unwrap($(p).lastPathComponent)
+function isDir(p) {
+  const d = Ref()
+  return fm.fileExistsAtPathIsDirectory(p, d) &amp;&amp; d[0]
+}
+JS</string>
+					<key>CheckedForUserDefaultShell</key>
+					<true/>
+					<key>inputMethod</key>
+					<integer>1</integer>
+					<key>shell</key>
+					<string>/bin/zsh</string>
+					<key>source</key>
+					<string></string>
+				</dict>
+				<key>BundleIdentifier</key>
+				<string>com.apple.RunShellScript</string>
+				<key>CFBundleVersion</key>
+				<string>2.0.3</string>
+				<key>CanShowSelectedItemsWhenRun</key>
+				<false/>
+				<key>CanShowWhenRun</key>
+				<true/>
+				<key>Category</key>
+				<array>
+					<string>AMCategoryUtilities</string>
+				</array>
+				<key>Class Name</key>
+				<string>RunShellScriptAction</string>
+				<key>InputUUID</key>
+				<string>6F0B7E0A-3C1D-4B8E-9A51-2D7C4E9F1A01</string>
+				<key>OutputUUID</key>
+				<string>6F0B7E0A-3C1D-4B8E-9A51-2D7C4E9F1A02</string>
+				<key>UUID</key>
+				<string>6F0B7E0A-3C1D-4B8E-9A51-2D7C4E9F1A03</string>
+				<key>UnlocalizedApplications</key>
+				<array>
+					<string>Automator</string>
+				</array>
+				<key>isViewVisible</key>
+				<integer>1</integer>
+			</dict>
+			<key>isViewVisible</key>
+			<integer>1</integer>
+		</dict>
+	</array>
+	<key>connectors</key>
+	<dict/>
+	<key>workflowMetaData</key>
+	<dict>
+		<key>applicationBundleID</key>
+		<string>com.apple.finder</string>
+		<key>applicationPath</key>
+		<string>/System/Library/CoreServices/Finder.app</string>
+		<key>inputTypeIdentifier</key>
+		<string>com.apple.Automator.fileSystemObject</string>
+		<key>outputTypeIdentifier</key>
+		<string>com.apple.Automator.nothing</string>
+		<key>presentationMode</key>
+		<integer>15</integer>
+		<key>processesInput</key>
+		<false/>
+		<key>serviceApplicationBundleID</key>
+		<string>com.apple.finder</string>
+		<key>serviceApplicationPath</key>
+		<string>/System/Library/CoreServices/Finder.app</string>
+		<key>serviceInputTypeIdentifier</key>
+		<string>com.apple.Automator.fileSystemObject</string>
+		<key>serviceOutputTypeIdentifier</key>
+		<string>com.apple.Automator.nothing</string>
+		<key>serviceProcessesInput</key>
+		<false/>
+		<key>systemImageName</key>
+		<string>NSActionTemplate</string>
+		<key>useAutomaticInputType</key>
+		<false/>
+		<key>workflowTypeIdentifier</key>
+		<string>com.apple.Automator.servicesMenu</string>
+	</dict>
+</dict>
+</plist>

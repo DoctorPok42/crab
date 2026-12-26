@@ -20,7 +20,8 @@ archives:
     format_overrides:
       - goos: windows
         formats: [zip]
-    files: [LICENSE, NOTICE, README.md]
+    # shortcut: the Finder Quick Action ships in every archive, Linux and Windows too; split archives by goos if that bothers anyone.
+    files: [LICENSE, NOTICE, README.md, "macos/Send with CrabS3.workflow/**/*"]
 
 checksum:
   name_template: checksums.txt
@@ -33,6 +34,7 @@ changelog:
 homebrew_casks:
   - name: crab
     binaries: [crab]
+    service: "macos/Send with CrabS3.workflow" # moved into ~/Library/Services: Finder > Quick Actions > Send with CrabS3
     homepage: https://github.com/DoctorPok42/crab
     description: Send files and secrets to CrabS3 from the terminal
     license: Apache-2.0
@@ -41,6 +43,12 @@ homebrew_casks:
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     hooks:
+      pre:
+        # Before the workflow is moved out of the staged folder, where post can no longer find it.
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ "{{staged_path}}" }}/macos/Send with CrabS3.workflow"]
+          end
       post:
         # The binary is not notarized: without this, macOS refuses to run it.
         # Homebrew's declarative steps DSL, not Ruby: {{staged_path}} is a Homebrew token, escaped for GoReleaser.

@@ -29,5 +29,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - if: runner.os == 'macOS' # the Finder Quick Action: its script compiles and reads crab's output
+        run: macos/quick-action-test.sh
       - run: CRAB_INSTALL_DIR="$RUNNER_TEMP/bin" sh install.sh
       - run: '"$RUNNER_TEMP/bin/crab" version'
