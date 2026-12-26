@@ -66,6 +66,7 @@ crab send contract.pdf --password --email bob@example.com --message "Signed copy
 - `--email` sends the link to someone; `--message` adds a note.
 - **Connection dropped, or Ctrl-C?** Nothing shows on the instance yet: files appear only once the whole batch is sent. Run the same command again: only the missing parts are sent, and the link stays the same. Never rerun it? The instance cleans up unfinished uploads by itself.
 - If the instance already has the same content, nothing is re-sent.
+- `--progress json` swaps the progress bar for one JSON line per update on stderr, for a program that draws its own (the Finder action does): `{"phase":"send","done":10,"total":40,"files":1,"filesTotal":4}`. `phase` is `hash`, `send`, then `finish` while the instance completes the files (`done` and `total` count files then, not bytes); `files` and `filesTotal` appear for several files, and `rate` (bytes a second) and `eta` (seconds left) once the speed can be measured. The text lines stay as they are.
 - Up to 4 requests are in flight at once (`--jobs`): several small files together, or several parts of a big one. A batch is finished 4 files at a time too. `--jobs 1` sends one thing at a time on a slow or shared link, `--jobs 8` pushes a fast one harder (up to 16).
 
 In a terminal you get one live progress bar (speed, time left, files done out of the total); in CI or a log file, plain lines. Several files end with a single summary line: add `-v` for one line per file. `NO_COLOR=1` turns colors off.
@@ -76,16 +77,21 @@ Before hashing or sending anything, crab checks the instance settings: file size
 
 ## From the Finder (macOS)
 
-Right-click files or folders, then **Quick Actions › Send with CrabS3**.
+Right-click files or folders, then **Quick Actions**:
 
-1. A window shows what you send (icon, name) and asks for the folder name (filled in when you send one folder), the expiry, picked from the instance's choices, and an optional password, typed twice. A password under the instance minimum, or two that differ, is caught right there.
-2. A progress window follows the upload: checking files, then bytes sent for one file, or files done for several. **Cancel** stops it; send again and crab resumes where it stopped.
+- **Send with CrabS3**: `crab send`. A window shows what you send and asks for the folder name (filled in when you send one folder), the expiry (the instance's choices), the most downloads, an email to send the link to, and a password typed twice. Everything but the expiry is optional.
+- **Share secret with CrabS3**: `crab secret`, for one small text file such as a `.env` or a key. It asks for the expiry, how many times the secret can be opened (up to the instance's limit) and an optional password.
+
+Both then follow the same steps:
+
+1. A wrong value (a password under the instance minimum or two that differ, a count that is not a number, an email without `@`) is caught in the window, with the field to fix.
+2. A progress window follows the upload: bytes sent, and files done when there are several. **Cancel** stops it; send again and crab resumes where it stopped.
 3. A last window shows the link, already on the clipboard, with **Open Link**. If crab refuses, its message shows instead.
 
-- Homebrew installs it with crab. Otherwise, double-click `macos/Send with CrabS3.workflow` (in the release archive or this repository) and choose Install, or copy it to `~/Library/Services`.
-- It runs the `crab` you installed and your saved `crab login`: log in once in a terminal first. It looks for crab in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin` and `~/go/bin`.
+- Homebrew installs both with crab. Otherwise, double-click a `.workflow` from `macos/` (in the release archive or this repository) and choose Install, or copy it to `~/Library/Services`. The action needs the `crab` of the same release.
+- They run the `crab` you installed and your saved `crab login`: log in once in a terminal first. They look for crab in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin` and `~/go/bin`.
 - Not in the menu? Turn it on in System Settings › Keyboard › Keyboard Shortcuts › Services › Files and Folders.
-- To change it, open the workflow in Automator: its one step is a shell script that runs a JavaScript (JXA) window. `macos/quick-action-test.sh` checks how it reads crab's output.
+- Both run `macos/quick-action.js` (JavaScript for macOS, JXA). Edit that file, then run `macos/build.sh` to write it into the two workflows. `macos/quick-action-test.sh` fails when they are out of date.
 
 ## Instance limits
 
@@ -125,7 +131,7 @@ export CRAB_PASSWORD=...   # only for --password
 
 ```sh
 go test ./...               # unit tests, against a fake CrabS3
-macos/quick-action-test.sh  # the Finder Quick Action, how it reads crab's output (macOS)
+macos/quick-action-test.sh  # the Finder Quick Actions: compile, parse crab's output, workflows up to date (macOS)
 e2e/run.sh                  # end-to-end, against a real one
 ```
 

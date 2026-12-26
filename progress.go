@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -17,6 +19,7 @@ type console struct {
 	w     io.Writer
 	tty   bool // live bar redrawn with \r
 	color bool
+	json  bool       // --progress=json: the bars become one JSON line each on w (see bar.event), for a program that draws its own
 	mu    sync.Mutex // the HTTP transport reads request bodies, hence draws the bar, from its own goroutine
 	shown bool       // a bar frame is on the current line
 	fd    int        // the terminal, to fit frames to its width
@@ -148,6 +151,8 @@ type bar struct {
 	start     time.Time
 	lastDraw  time.Time
 	lastPlain int // last part number printed in plain mode
+	files     int // files finished and in the batch, for the JSON events; 0 total: not a batch
+	filesAll  int
 }
 
 // inBatch adds the whole batch to the line: total progress, and a speed and time left over every file.
@@ -178,17 +183,53 @@ func (b *bar) skipBytes(n int64) {
 	b.base += n
 }
 
-func (b *bar) setLabel(label string) {
+// setFiles counts a finished file on the batch bar.
+func (b *bar) setFiles(done, total int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.label = label
+	b.files, b.filesAll = done, total
+	b.label = fmt.Sprintf("send %d/%d files", done, total)
 }
 
 // redraw repaints at most every 100 ms; the caller holds b.mu.
 func (b *bar) redraw() {
-	if b.c.tty && time.Since(b.lastDraw) >= 100*time.Millisecond {
+	if (b.c.tty || b.c.json) && time.Since(b.lastDraw) >= 100*time.Millisecond {
 		b.lastDraw = time.Now()
-		b.c.draw(b.line())
+		if b.c.json {
+			b.event()
+		} else {
+			b.c.draw(b.line())
+		}
+	}
+}
+
+// event writes the bar as one JSON line: {"phase":"send","done":10,"total":40,"files":1,"filesTotal":4,"rate":5,"eta":6}.
+// rate (bytes a second) and eta (seconds left) appear once the speed can be measured.
+// phase is "hash" or "send" (finish has its own event); files and filesTotal appear for a batch only. The text lines around it stay as they are.
+func (b *bar) event() {
+	e := map[string]any{"phase": strings.Fields(b.label)[0], "done": b.done, "total": b.total}
+	if b.filesAll > 0 {
+		e["files"], e["filesTotal"] = b.files, b.filesAll
+	}
+	if speed := rate(b.done-b.base, time.Since(b.start)); speed > 0 { // same figures as the terminal bar, once measurable
+		e["rate"] = speed
+		e["eta"] = int(math.Round(float64(max(0, b.total-b.done)) / float64(speed)))
+	}
+	b.c.emit(e)
+}
+
+// emit writes one JSON progress line.
+func (c *console) emit(e map[string]any) {
+	line, _ := json.Marshal(e)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fmt.Fprintf(c.w, "%s\n", line)
+}
+
+// finishEvent reports the files completed on the instance once every byte is sent (--progress json only).
+func (c *console) finishEvent(done, total int) {
+	if c.json {
+		c.emit(map[string]any{"phase": "finish", "done": done, "total": total})
 	}
 }
 
@@ -196,7 +237,7 @@ func (b *bar) redraw() {
 func (b *bar) plain(n, total int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.c.tty && n != b.lastPlain {
+	if !b.c.tty && !b.c.json && n != b.lastPlain {
 		b.lastPlain = n
 		fmt.Fprintf(b.c.w, "  %s part %d/%d · %s / %s\n", b.label, n, total, formatBytes(b.done), formatBytes(b.total))
 	}
