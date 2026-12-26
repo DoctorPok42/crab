@@ -1071,23 +1071,7 @@ func TestSendProgressJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var phases []string
-	for _, l := range strings.Split(errOut, "\n") {
-		if strings.HasPrefix(l, "{") {
-			var e struct {
-				Phase       string `json:"phase"`
-				Done, Total int64
-			}
-			wantTotal := int64(11) // bytes; the finish event counts files
-			if strings.Contains(l, `"finish"`) {
-				wantTotal = 1
-			}
-			if err := json.Unmarshal([]byte(l), &e); err != nil || e.Total != wantTotal {
-				t.Fatalf("bad event %q: %v", l, err)
-			}
-			phases = append(phases, e.Phase)
-		}
-	}
+	phases := progressPhases(t, errOut, 11, 1)
 	if n := len(phases); n < 3 || phases[0] != "hash" || phases[n-3] != "send" || phases[n-2] != "finish" || phases[n-1] != "finish" {
 		t.Errorf("phases %v, want hash, send, then finish at 0 and 1 of 1", phases)
 	}
@@ -1097,4 +1081,28 @@ func TestSendProgressJSON(t *testing.T) {
 	if _, err := sendCmd("x", "--progress", "xml"); err == nil || !strings.Contains(err.Error(), "--progress") {
 		t.Errorf("--progress xml: err = %v", err)
 	}
+}
+
+// progressPhases returns the phase of each JSON event in errOut, checking its total: bytes, or files for finish.
+func progressPhases(t *testing.T, errOut string, bytes, files int64) []string {
+	t.Helper()
+	var phases []string
+	for _, l := range strings.Split(errOut, "\n") {
+		if !strings.HasPrefix(l, "{") {
+			continue
+		}
+		var e struct {
+			Phase       string `json:"phase"`
+			Done, Total int64
+		}
+		want := bytes
+		if strings.Contains(l, `"finish"`) {
+			want = files
+		}
+		if err := json.Unmarshal([]byte(l), &e); err != nil || e.Total != want {
+			t.Fatalf("bad event %q: %v", l, err)
+		}
+		phases = append(phases, e.Phase)
+	}
+	return phases
 }

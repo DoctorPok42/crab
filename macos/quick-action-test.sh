@@ -45,6 +45,11 @@ function run() {
   eq(checkForm({ password: '', confirm: '', max: '3', email: 'bob' }, { minPassword: 0 }, false), { error: 'That email address looks wrong.', errorKey: 'email' }, 'email')
   eq(checkForm({ password: 'x', confirm: 'y', max: '', email: '' }, { minPassword: 0 }, false), { error: 'The passwords differ.', errorKey: 'confirm' }, 'passwords differ')
   eq(checkForm({ password: '', confirm: '', max: '3', email: 'bob@x.io', views: '2' }, { minPassword: 0 }, false), undefined, 'valid form')
+  eq(expiryChoices({ choices: [1, 7, 30], defaultDays: 7 }, false), { days: [1, 7, 30], titles: ['1 day', '7 days (default)', '30 days'], first: 1 }, 'expiry from the instance')
+  eq(expiryChoices({ choices: [] }, false), { days: [null, 1, 7, 14, 30], titles: ['Instance default', '1 day', '7 days', '14 days', '30 days'], first: 0 }, 'expiry, none listed')
+  eq(expiryChoices({ choices: [1, 7], defaultDays: 7 }, true).titles, ['1 day (default)', '3 days', '7 days', '14 days', '30 days'], 'secret expiry')
+  eq(crabArgs({ views: '2', days: 3, password: 'x' }, true), ['secret', '--views', '2', '--expire', '3', '--password'], 'secret args')
+  eq(crabArgs({ name: 'n', max: '3', email: 'a@b.io' }, false), ['send', '--progress', 'json', '--name', 'n', '--max', '3', '--email', 'a@b.io'], 'send args, instance expiry')
   return 'ok'
 }
 JS
