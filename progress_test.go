@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -70,11 +71,12 @@ func TestSummary(t *testing.T) {
 
 func TestSharedBarCountsFilesAndKeepsSkippedBytesOutOfTheSpeed(t *testing.T) {
 	c := &console{w: &bytes.Buffer{}, tty: true, fd: -1}
-	b := c.bar("send 0/3 files", 300, 0)
+	b := c.bar("send", 300, 0)
+	b.setFiles(0, 3)
 	b.skipBytes(100) // a file the instance already had
 	b.add(30)
 	b.add(20) // parts of two files, reported from their own goroutines
-	b.setLabel("send 1/3 files")
+	b.setFiles(1, 3)
 	line := b.line()
 	for _, want := range []string{"send 1/3 files", " 50%", "150 B / 300 B"} {
 		if !strings.Contains(line, want) {
@@ -139,5 +141,41 @@ func TestBarPastItsTotalStaysAt100Percent(t *testing.T) {
 	b.set(25) // the file grew while it was read
 	if line := b.line(); !strings.Contains(line, "100%") {
 		t.Errorf("line = %q", line)
+	}
+}
+
+// --progress=json: the bars become JSON lines, with no redraw and no plain part lines.
+func TestJSONProgressWritesOneEventPerUpdate(t *testing.T) {
+	var out bytes.Buffer
+	c := &console{w: &out, json: true, fd: -1}
+	b := c.bar("send", 300, 0)
+	b.setFiles(1, 3)
+	b.set(150)
+	b.plain(1, 2)
+	want := `{"done":150,"files":1,"filesTotal":3,"phase":"send","total":300}` + "\n"
+	if out.String() != want {
+		t.Errorf("got %q, want %q", out.String(), want)
+	}
+	out.Reset()
+	one := c.bar("hash", 8, 0)
+	one.set(4)
+	if want := `{"done":4,"phase":"hash","total":8}` + "\n"; out.String() != want {
+		t.Errorf("single file: got %q, want %q", out.String(), want)
+	}
+}
+
+func TestJSONProgressGivesSpeedAndTimeLeft(t *testing.T) {
+	var out bytes.Buffer
+	c := &console{w: &out, json: true, fd: -1}
+	b := c.bar("send", 300, 0)
+	b.start = time.Now().Add(-10 * time.Second) // 150 B in 10 s: 15 B/s, 10 s to go
+	b.set(150)
+	var e struct{ Rate, Eta int }
+	if err := json.Unmarshal(out.Bytes(), &e); err != nil {
+		t.Fatal(err)
+	}
+	// the clock moves a little between start and set: 15 B/s and 10 s, give or take one
+	if e.Rate < 14 || e.Rate > 15 || e.Eta < 10 || e.Eta > 11 {
+		t.Errorf("rate %d, eta %d, want about 15 B/s and 10 s: %s", e.Rate, e.Eta, out.String())
 	}
 }

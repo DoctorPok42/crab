@@ -28,7 +28,7 @@ import (
 
 const headerContentType = "Content-Type"
 
-const sendUsage = "usage: crab send FILE|FOLDER... [--name NAME] [--expire 7d] [--max 3] [--password] [--email ADDR [--message TEXT]] [--jobs 4] [-v]"
+const sendUsage = "usage: crab send FILE|FOLDER... [--name NAME] [--expire 7d] [--max 3] [--password] [--email ADDR [--message TEXT]] [--jobs 4] [-v] [--progress json]"
 
 // send uploads one or more files under a single link, following CrabS3/doc/api-cli.md.
 func send(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -46,6 +46,9 @@ func send(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	c := newClient(base, token)
 	con := newConsole(stderr)
+	if o.progress == "json" {
+		con.json, con.tty, con.color = true, false, false
+	}
 
 	items, ignored, err := openItems(o.paths)
 	if err != nil {
@@ -107,7 +110,8 @@ type sendOptions struct {
 	email, message string
 	name           string // folder name shown on the link; empty = none sent, the instance falls back to the id
 	verbose        bool
-	jobs           int // parts of one file sent at the same time
+	jobs           int    // parts of one file sent at the same time
+	progress       string // "" or "json"
 }
 
 func parseSendArgs(args []string, stderr io.Writer) (sendOptions, error) {
@@ -122,6 +126,7 @@ func parseSendArgs(args []string, stderr io.Writer) (sendOptions, error) {
 	fs.StringVar(&o.message, "message", "", "message added to the email (needs --email)")
 	fs.BoolVar(&o.verbose, "verbose", false, "one line per file")
 	fs.BoolVar(&o.verbose, "v", false, "short for --verbose")
+	fs.StringVar(&o.progress, "progress", "", `"json": one JSON line per progress update on stderr, for a program to read`)
 	fs.IntVar(&o.jobs, "jobs", 4, "requests in flight at once (files, parts, completions), 1 to 16")
 
 	var err error
@@ -138,6 +143,8 @@ func parseSendArgs(args []string, stderr io.Writer) (sendOptions, error) {
 	switch {
 	case o.maxDl < 0:
 		return o, errors.New("--max must be positive")
+	case o.progress != "" && o.progress != "json":
+		return o, fmt.Errorf("invalid --progress %q: only json", o.progress)
 	case o.jobs < 1 || o.jobs > 16:
 		return o, errors.New("--jobs must be between 1 and 16")
 	case o.email != "" && !strings.Contains(o.email, "@"):
@@ -508,7 +515,8 @@ func (b *batch) sendFiles() ([]*pending, error) {
 	workers := min(b.jobs, len(b.items))
 	b.partJobs = max(1, b.jobs/workers)
 	if len(b.items) > 1 {
-		b.shared = b.con.bar(b.filesLabel(0), b.total, 0)
+		b.shared = b.con.bar("send", b.total, 0)
+		b.shared.setFiles(0, len(b.items))
 	}
 	order := make([]int, len(b.items))
 	for i := range order {
@@ -538,15 +546,11 @@ func (b *batch) sendFiles() ([]*pending, error) {
 	return toComplete, nil
 }
 
-func (b *batch) filesLabel(done int32) string {
-	return fmt.Sprintf("send %d/%d files", done, len(b.items))
-}
-
 // fileDone counts a file on the shared bar; credit is the bytes of the file that no part reported.
 func (b *batch) fileDone(credit int64) {
 	if b.shared != nil {
 		b.shared.skipBytes(credit)
-		b.shared.setLabel(b.filesLabel(b.finished.Add(1)))
+		b.shared.setFiles(int(b.finished.Add(1)), len(b.items))
 	}
 }
 
@@ -564,6 +568,7 @@ func (b *batch) mark(i int, set func(*fileState)) {
 func (b *batch) completeAll(toComplete []*pending) error {
 	b.endSpin()
 	var done atomic.Int32
+	b.con.finishEvent(0, len(toComplete))
 	if n := len(toComplete); n > 1 {
 		defer b.con.spin(func() string {
 			switch k := int(done.Load()); k {
@@ -580,7 +585,7 @@ func (b *batch) completeAll(toComplete []*pending) error {
 		if err := b.complete(p); err != nil {
 			return b.named(b.items[p.i], err)
 		}
-		done.Add(1)
+		b.con.finishEvent(int(done.Add(1)), len(toComplete))
 		return nil
 	})
 	if err != nil {

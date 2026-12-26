@@ -15,7 +15,7 @@ const usage = `crab: send files and secrets to CrabS3
 Usage:
   crab login [--url URL] [--insecure-storage]
                            save your instance URL and access token (keychain, else config file)
-  crab send FILE|FOLDER... [--name NAME] [--expire 7d] [--max 3] [--password] [--email ADDR [--message TEXT]] [--jobs 4] [-v]
+  crab send FILE|FOLDER... [--name NAME] [--expire 7d] [--max 3] [--password] [--email ADDR [--message TEXT]] [--jobs 4] [-v] [--progress json]
                            upload files and folders under one link, print and copy it; rerun to resume
   crab secret [FILE] [--expire 1d] [--views 1] [--password]
                            store a short text (typed, piped or from FILE), print and copy its link

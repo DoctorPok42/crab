@@ -21,7 +21,7 @@ archives:
       - goos: windows
         formats: [zip]
     # shortcut: the Finder Quick Action ships in every archive, Linux and Windows too; split archives by goos if that bothers anyone.
-    files: [LICENSE, NOTICE, README.md, "macos/Send with CrabS3.workflow/**/*"]
+    files: [LICENSE, NOTICE, README.md, "macos/*.workflow/**/*"]
 
 checksum:
   name_template: checksums.txt
@@ -35,6 +35,9 @@ homebrew_casks:
   - name: crab
     binaries: [crab]
     service: "macos/Send with CrabS3.workflow" # moved into ~/Library/Services: Finder > Quick Actions > Send with CrabS3
+    # service takes one path; a cask may list several, so the second is written as it would be by hand.
+    custom_block: |
+      service "macos/Share secret with CrabS3.workflow"
     homepage: https://github.com/DoctorPok42/crab
     description: Send files and secrets to CrabS3 from the terminal
     license: Apache-2.0
@@ -48,6 +51,7 @@ homebrew_casks:
         install_steps: |
           on_macos do
             run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ "{{staged_path}}" }}/macos/Send with CrabS3.workflow"]
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ "{{staged_path}}" }}/macos/Share secret with CrabS3.workflow"]
           end
       post:
         # The binary is not notarized: without this, macOS refuses to run it.
